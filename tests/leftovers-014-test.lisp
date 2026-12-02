@@ -222,11 +222,19 @@ thread methods), METHODS a cons whose car lists the methods it got."
                        (sleep 2)))
       (let ((conn (mq-backend-amqp:open-amqp-connection :host "127.0.0.1" :port port :heartbeat 0)))
         (bt2:wait-on-semaphore sent :timeout 5)
-        (sleep 0.3)
-        (let ((n (mq-backend-amqp::%pending-input conn)))
-          #+(and sbcl (not win32))
-          (ok (and n (>= n 20000)) (format nil "~S unread octets counted (sent 20000)" n))
-          #-(and sbcl (not win32))
-          (ok t (format nil "~S (not checked here)" n)))
+        ;; The count includes octets the DEADLINE-STREAM already buffered
+        ;; (io-socket 0.4.0), so it reaches 20000 however the handshake's reads
+        ;; split them; wait only for loopback delivery.
+        (let ((n (loop with end = (+ (get-internal-real-time)
+                                     (* 5 internal-time-units-per-second))
+                       for n = (mq-backend-amqp::%pending-input conn)
+                       until (or (null n) (>= n 20000)
+                                 (> (get-internal-real-time) end))
+                       do (sleep 0.01)
+                       finally (return n))))
+          #+sbcl
+          (ok (eql n 20000) (format nil "~S unread octets counted (sent 20000)" n))
+          #-sbcl
+          (ok (null n) (format nil "~S (unknown outside SBCL)" n)))
         (close conn :abort t)
         (bt2:join-thread thread)))))
