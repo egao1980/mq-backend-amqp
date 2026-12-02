@@ -104,15 +104,18 @@ jobs:
       - name: No live test skipped
         if: always()
         run: |
-          log="$RUNNER_TEMP/test.log"
-          [[ -s "$log" ]] || { echo "::error::no test transcript"; exit 1; }
+          raw="$RUNNER_TEMP/test.log"
+          [[ -s "$raw" ]] || { echo "::error::no test transcript"; exit 1; }
+          # Rove colours its output: strip the escapes before matching.
+          log="$RUNNER_TEMP/test-plain.log"
+          sed 's/\x1b\[[0-9;]*m//g; s/\r$//' "$raw" > "$log"
           if grep -nE 'no RabbitMQ at|MQ_AMQP_TEST_TLS_PORT|does not answer on ::1' "$log"; then
             echo "::error::live tests skipped (see above)"
             exit 1
           fi
           # Every live-* deftest in tests/ must show up as run.
           want=$(grep -hoE "^\(deftest(-parametrize)? live-[a-z0-9-]+" tests/*.lisp | sed "s/.* //" | sort -u)
-          got=$(tr -d "\r" < "$log" | grep -oE "^live-[a-z0-9-]+" | sort -u)
+          got=$({ grep -oE "^live-[a-z0-9-]+" "$log" || true; } | sort -u)
           missing=$(comm -23 <(echo "$want") <(echo "$got"))
           echo "live tests run: $(echo "$got" | grep -c .) of $(echo "$want" | grep -c .)"
           [[ -z "$missing" ]] || { echo "::error::live tests not run: $missing"; exit 1; }
