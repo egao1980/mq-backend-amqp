@@ -1,7 +1,7 @@
 (in-package #:mq-backend-amqp)
 
-;;; A live AMQP 0-9-1 session: socket (usocket; TLS through cl-stack-ssl's
-;;; cl+ssl), protocol header, Start / Start-Ok (SASL PLAIN), Tune / Tune-Ok,
+;;; A live AMQP 0-9-1 session: socket (io-socket's deadline-bounded
+;;; DEADLINE-STREAM; TLS through cl-stack-ssl's cl+ssl over its descriptor), protocol header, Start / Start-Ok (SASL PLAIN), Tune / Tune-Ok,
 ;;; Open, Channel.Open; synchronous replies; heartbeats; Close both ways.
 
 ;;; --- conditions ------------------------------------------------------------
@@ -10,8 +10,9 @@
   ((cause :initarg :cause :reader amqp-transport-error-cause :initform nil))
   (:report (lambda (c s)
              (format s "amqp connection error~@[: ~a~]" (mq-protocol:mq-error-message c))))
-  (:documentation "The socket could not be opened or failed: CAUSE is the usocket,
-stream or cl+ssl condition."))
+  (:documentation "The socket could not be opened or failed: CAUSE is the
+io-socket (IO-TIMEOUT, IO-SOCKET-ERROR), usocket, stream or cl+ssl
+condition."))
 
 (define-condition amqp-blocked-timeout (amqp-transport-error)
   ()
@@ -105,8 +106,14 @@ them too."
 (defmacro %with-transport-errors ((endpoint) &body body)
   "Run BODY; a socket, stream or TLS failure becomes AMQP-TRANSPORT-ERROR."
   `(handler-case (progn ,@body)
-     ;; cl+ssl exports no base condition; CL+SSL-ERROR is its root.
-     ((or usocket:socket-error usocket:ns-error stream-error cl+ssl::cl+ssl-error) (e)
+     ;; io-socket's IO-TIMEOUT and IO-SOCKET-ERROR are STREAM-ERRORs. cl+ssl
+     ;; exports no base condition; CL+SSL-ERROR is its root. io-socket's
+     ;; SBCL connect makes its sockets with sb-bsd-sockets, whose own errors
+     ;; can escape it (no address family, a name that does not resolve).
+     ((or usocket:socket-error usocket:ns-error stream-error cl+ssl::cl+ssl-error
+          #+sbcl sb-bsd-sockets:socket-error
+          #+sbcl sb-bsd-sockets:name-service-error)
+         (e)
        (error 'amqp-transport-error :message (format nil "~A: ~A" ,endpoint e)
                                     :cause e))))
 
@@ -129,8 +136,18 @@ publish. → T when a heartbeat was sent."
           (write-amqp-frame connection (encode-heartbeat)))
         t))))
 
-(defun %drop-socket (conn)
-  "Release the socket, if the connection owns one."
+(defvar *close-timeout* 5
+  "Seconds CLOSE waits in all for the broker's Close-Ok (%WAIT-FOR-CLOSE-OK),
+and then for the socket's own close (%DROP-SOCKET).")
+
+(defun %drop-socket (conn &key (abort t))
+  "Release the socket, if the connection owns one: the TLS stream (if any)
+first, then the IO-SOCKET:DEADLINE-STREAM under it. ABORT (the default:
+the connection failed or is being given up) resets the connection, so the
+close never waits for a broker that stopped reading. Without ABORT (CLOSE
+after the broker's Close-Ok) the streams are closed normally, flushing
+within *CLOSE-TIMEOUT* seconds (WITH-IO-DEADLINE), and reset if that
+fails."
   (let ((socket (%connection-socket conn))
         (stream (amqp-connection-stream conn)))
     (setf (amqp-connection-closed-p conn) t)
@@ -138,11 +155,17 @@ publish. → T when a heartbeat was sent."
       (setf (%connection-socket conn) nil)
       ;; The connection is going away: its own transport errors on the
       ;; way down are of no further use.
-      (handler-case
-          (progn
-            (when (streamp stream) (close stream :abort t))
-            (usocket:socket-close socket))
-        ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error) () nil)))
+      (flet ((close-all ()
+               (unwind-protect
+                    (when (and (streamp stream) (not (eq stream socket)))
+                      (handler-case (close stream :abort abort)
+                        ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error) () nil)))
+                 (handler-case (close socket :abort abort)
+                   ((or stream-error usocket:socket-error) ()
+                     (close socket :abort t))))))
+        (if abort
+            (close-all)
+            (io-socket:with-io-deadline (*close-timeout*) (close-all)))))
     (and socket t)))
 
 (defun %close-args (method)
@@ -274,111 +297,79 @@ inside the read would leave it unread."
                             (write-amqp-method conn :channel-flow-ok :channel (amqp-frame-channel frame)
                                                :active active))))
 
-(defun %call-with-deadline (seconds endpoint what thunk &key conn)
-  "Call THUNK, which waits on a socket, for at most SECONDS (NIL: no limit).
-Past that, CONN's socket (if given) is dropped and AMQP-TRANSPORT-ERROR
-signalled: \"ENDPOINT: WHAT within SECONDS s\". On SBCL every wait for the
-socket inside THUNK, plain or TLS, is bounded (SB-SYS:WITH-DEADLINE; cl+ssl
-waits through it too); elsewhere THUNK runs unbounded."
+(defun %call-with-deadline (seconds endpoint what thunk &key conn on-timeout)
+  "Call THUNK, which waits on a socket, for at most SECONDS (NIL: no limit),
+under IO-SOCKET:WITH-IO-DEADLINE. Past that, CONN's socket (if given) is
+dropped and AMQP-TRANSPORT-ERROR signalled: \"ENDPOINT: WHAT within SECONDS
+s\", the IO-TIMEOUT as its cause. Every wait of the connection's
+DEADLINE-STREAM is bounded, on every OS; a TLS stream's waits (cl+ssl over
+the raw descriptor) are bounded on SBCL. ON-TIMEOUT, when given, is called
+with the IO-TIMEOUT first and may keep waiting with IO-SOCKET:EXTEND-DEADLINE.
+It is bound outside WITH-IO-DEADLINE so that it also sees the IO-TIMEOUT
+that WITH-IO-DEADLINE makes of SBCL's deadline in a TLS wait (a handler
+runs with only the handlers outside it active)."
   (if (null seconds)
       (funcall thunk)
-      (progn
-        #+sbcl
-        (handler-case (sb-sys:with-deadline (:seconds seconds)
-                        (funcall thunk))
-          (sb-sys:deadline-timeout ()
-            (when conn (%drop-socket conn))
-            (error 'amqp-transport-error
-                   :message (format nil "~A: ~A within ~,1F s" endpoint what seconds))))
-        #-sbcl
-        (funcall thunk))))
+      (handler-case
+          (handler-bind ((io-socket:io-timeout
+                           (lambda (c) (when on-timeout (funcall on-timeout c)))))
+            (io-socket:with-io-deadline ((max 0 seconds))
+              (funcall thunk)))
+        (io-socket:io-timeout (e)
+          (when conn (%drop-socket conn))
+          (error 'amqp-transport-error
+                 :message (format nil "~A: ~A within ~,1F s" endpoint what seconds)
+                 :cause e)))))
 
 (defvar *read-deadline* nil
-  "NIL, or the internal real time by which reads must be done whatever the
-heartbeat: OPEN-AMQP-CONNECTION binds it to its CONNECT-TIMEOUT for the
-handshake (%READ-FRAME-WITHIN).")
-
-(defvar *byte-wise-deadline-reads* #+(and sbcl win32) t #-(and sbcl win32) nil
-  "Bound a plain socket's frame reads by waiting for each octet (usocket
-WAIT-FOR-INPUT, %DEADLINE-READER) rather than by SB-SYS:WITH-DEADLINE.
-SBCL's deadlines bound TLS reads everywhere (cl+ssl waits through
-SB-SYS:WAIT-UNTIL-FD-USABLE) but not a plain socket read on Windows, so
-this is on there.")
+  "NIL, or the internal real time by which reads and writes must be done
+whatever the heartbeat: OPEN-AMQP-CONNECTION binds it to its CONNECT-TIMEOUT
+for the handshake (%READ-FRAME-WITHIN, %WRITE-WINDOW), which also runs under
+IO-SOCKET:WITH-IO-DEADLINE of that length.")
 
 (defclass %deadline-reader ()
   ((conn :initarg :conn :reader %dr-conn)
    (seconds :initarg :seconds :reader %dr-seconds
-            :documentation "How long the socket may give nothing (NIL: only LIMIT).")
+            :documentation "How long a chunk may take (NIL: only LIMIT).")
    (limit :initarg :limit :initform nil :reader %dr-limit
           :documentation "NIL, or the internal real time by which all reads are done.")
-   (byte-wise :initarg :byte-wise :initform nil :reader %dr-byte-wise-p)
    (what :initarg :what :reader %dr-what))
-  (:documentation "A READ-AMQP-OCTETS source over CONN's socket stream that
-gives up when the socket gives nothing for SECONDS, or at LIMIT: the socket
-is dropped and AMQP-TRANSPORT-ERROR signalled. Octets that keep coming are
-waited for however long the frame takes (pika's heartbeat checker counts
-octets too), and heartbeats are sent meanwhile. BYTE-WISE: each octet is
-read once usocket's WAIT-FOR-INPUT says the socket has one (plain sockets
-on Windows, see *BYTE-WISE-DEADLINE-READS*); otherwise chunks of 4096
-octets are read, each under SB-SYS:WITH-DEADLINE (%CALL-WITH-DEADLINE)."))
+  (:documentation "A READ-AMQP-OCTETS source over CONN's stream that reads in
+chunks of 4096 octets, each under WITH-IO-DEADLINE of SECONDS (no later
+than LIMIT): past it the socket is dropped and AMQP-TRANSPORT-ERROR
+signalled. Octets that keep coming are waited for however long the frame
+takes (pika's heartbeat checker counts octets too), and heartbeats are sent
+between chunks."))
 
 (defmethod read-amqp-octets ((source %deadline-reader) n)
-  (let ((conn (%dr-conn source))
-        (buf (make-array n :element-type '(unsigned-byte 8))))
+  (let* ((conn (%dr-conn source))
+         (stream (amqp-connection-stream conn))
+         (buf (make-array n :element-type '(unsigned-byte 8))))
     (flet ((window ()
-             ;; Seconds from now until the reader gives up, if nothing comes.
+             ;; Seconds from now that the next chunk may take.
              (let ((limit (and (%dr-limit source)
                                (/ (- (%dr-limit source) (get-internal-real-time))
                                   internal-time-units-per-second)))
                    (seconds (%dr-seconds source)))
-               (max 0 (if (and limit seconds) (min limit seconds) (or limit seconds)))))
-           (eof (got)
-             (error 'amqp-transport-error
-                    :message (format nil "~A: unexpected EOF (got ~D of ~D)" (%endpoint conn) got n))))
-      (if (%dr-byte-wise-p source)
-          (let ((stream (amqp-connection-stream conn))
-                (socket (%connection-socket conn))
-                (deadline nil))
-            (dotimes (i n buf)
-              (setf deadline nil)
-              (loop until (listen stream)
-                    do (let ((left (if deadline
-                                       (/ (- deadline (get-internal-real-time))
-                                          internal-time-units-per-second)
-                                       (let ((w (window)))
-                                         (setf deadline (+ (get-internal-real-time)
-                                                           (round (* w internal-time-units-per-second))))
-                                         w))))
-                         (unless (plusp left)
-                           (%drop-socket conn)
-                           (error 'amqp-transport-error
-                                  :message (format nil "~A: ~A within ~,1F s"
-                                                   (%endpoint conn) (%dr-what source) (window))))
-                         (amqp-heartbeat-tick conn)
-                         ;; Ready is an octet or the end of the stream:
-                         ;; READ-BYTE does not block then.
-                         (when (usocket:wait-for-input socket :timeout (float (min left 0.5))
-                                                              :ready-only t)
-                           (return))))
-              (let ((octet (read-byte stream nil nil)))
-                (unless octet (eof i))
-                (setf (aref buf i) octet))))
-          (let ((stream (amqp-connection-stream conn)))
-            (loop with start = 0
-                  while (< start n)
-                  do (let ((end (min n (+ start 4096))))
-                       (amqp-heartbeat-tick conn)
-                       (%call-with-deadline (window) (%endpoint conn) (%dr-what source)
-                                            (lambda ()
-                                              (let ((got (read-sequence buf stream :start start :end end)))
-                                                (unless (= got end) (eof got))))
-                                            :conn conn)
-                       (setf start end)))
-            buf)))))
+               (max 0 (if (and limit seconds) (min limit seconds) (or limit seconds))))))
+      (loop with start = 0
+            while (< start n)
+            do (let ((end (min n (+ start 4096))))
+                 (amqp-heartbeat-tick conn)
+                 (%call-with-deadline (window) (%endpoint conn) (%dr-what source)
+                                      (lambda ()
+                                        (let ((got (read-sequence buf stream :start start :end end)))
+                                          (unless (= got end)
+                                            (error 'amqp-transport-error
+                                                   :message (format nil "~A: unexpected EOF (got ~D of ~D)"
+                                                                    (%endpoint conn) got n)))))
+                                      :conn conn)
+                 (setf start end)))
+      buf)))
 
 (defun %read-frame-within (conn seconds what)
-  "READ-AMQP-FRAME on CONN, given up when the socket gives nothing for
-SECONDS (NIL: no limit) or at *READ-DEADLINE*: the socket is dropped and
+  "READ-AMQP-FRAME on CONN, given up when a chunk of it takes SECONDS (NIL:
+no limit) or at *READ-DEADLINE*: the socket is dropped and
 AMQP-TRANSPORT-ERROR signalled (\"WHAT within N s\"). A frame whose octets
 keep coming is waited for (%DEADLINE-READER). Without a socket, or with no
 bound at all, it is a plain READ-AMQP-FRAME."
@@ -391,10 +382,7 @@ bound at all, it is a plain READ-AMQP-FRAME."
                                              :conn conn
                                              :seconds seconds
                                              :limit *read-deadline*
-                                             :what (if handshake "no AMQP handshake" what)
-                                             :byte-wise (and *byte-wise-deadline-reads*
-                                                             (not (typep (amqp-connection-stream conn)
-                                                                         'cl+ssl::ssl-stream))))))
+                                             :what (if handshake "no AMQP handshake" what))))
       (read-amqp-frame conn)))
 
 ;;; --- bounded writes ----------------------------------------------------------
@@ -415,45 +403,6 @@ is taken to be gone: two heartbeat intervals, and no later than
                      (max 0 (/ (- *read-deadline* (get-internal-real-time))
                                internal-time-units-per-second)))))
     (if (and seconds limit) (min seconds limit) (or seconds limit))))
-
-#+(and sbcl win32)
-(progn
-  (sb-alien:define-alien-type nil
-      (sb-alien:struct %ws-fd-set
-                       ;; u_int fd_count, padded to the SOCKET size on Win64
-                       (count sb-alien:signed)
-                       (array (array sb-alien:signed 64))))
-  (sb-alien:define-alien-type nil
-      (sb-alien:struct %ws-timeval
-                       (sec sb-alien:long)
-                       (usec sb-alien:long)))
-  (sb-alien:define-alien-routine ("select" %ws-select) sb-alien:int
-    (nfds sb-alien:int)
-    (readfds (* t))
-    (writefds (* (sb-alien:struct %ws-fd-set)))
-    (exceptfds (* t))
-    (timeout (* (sb-alien:struct %ws-timeval))))
-
-  (defun %socket-writable-within-p (conn seconds)
-    "Does CONN's socket take octets within SECONDS? Winsock select(): a
-blocking send() to a socket it calls writable does not block. SBCL's
-deadlines do not bound a plain socket's write on Windows, so writes wait
-for this first, chunk by chunk, as reads wait for each octet there."
-    (let ((handle (sb-bsd-sockets:socket-file-descriptor
-                   (usocket:socket (%connection-socket conn)))))
-      (sb-alien:with-alien ((set (sb-alien:struct %ws-fd-set))
-                            (tv (sb-alien:struct %ws-timeval)))
-        (multiple-value-bind (sec frac) (floor (max 0 seconds))
-          (setf (sb-alien:slot set 'count) 1
-                (sb-alien:deref (sb-alien:slot set 'array) 0) handle
-                (sb-alien:slot tv 'sec) sec
-                (sb-alien:slot tv 'usec) (min 999999 (floor (* frac 1000000)))))
-        (let ((rv (%ws-select 0 nil (sb-alien:addr set) nil (sb-alien:addr tv))))
-          (when (minusp rv)
-            (error 'amqp-transport-error
-                   :message (format nil "~A: select() failed: WSA error ~D" (%endpoint conn)
-                                    (sockint::wsa-get-last-error))))
-          (plusp rv))))))
 
 (defun %fionread (fd)
   "Octets the kernel holds unread on socket descriptor FD, or NIL when
@@ -482,39 +431,43 @@ arm64, which a plain foreign call does not do."
   "How many octets the broker sent that CONN's socket holds unread, as the
 kernel counts them (FIONREAD, %FIONREAD; else a peek of at most 8192
 octets), or NIL when unknown. It grows while the broker sends, even when
-nothing reads them, however much already waits (a prefetching consumer)."
+nothing reads them, however much already waits (a prefetching consumer).
+Octets the DEADLINE-STREAM already took into its own buffer are not
+counted: only growth matters (%WRITE-OCTETS-WITHIN)."
   (let ((socket (%connection-socket conn)))
     (and socket
          (handler-case
              (progn
                #+(and sbcl win32)
-               (usocket::bytes-available-for-read socket)
+               (usocket::bytes-available-for-read (io-socket:deadline-stream-socket socket))
                #+(and sbcl (not win32))
-               (or (%fionread (sb-bsd-sockets:socket-file-descriptor (usocket:socket socket)))
+               (or (%fionread (io-socket:deadline-stream-fd socket))
                    (let ((buf (make-array 8192 :element-type '(unsigned-byte 8))))
                      (declare (dynamic-extent buf))
                      (multiple-value-bind (got length)
-                         (sb-bsd-sockets:socket-receive (usocket:socket socket) buf nil
-                                                        :peek t :dontwait t)
+                         (sb-bsd-sockets:socket-receive
+                          (usocket:socket (io-socket:deadline-stream-socket socket)) buf nil
+                          :peek t :dontwait t)
                        (if got length 0))))
                #-sbcl nil)
            ((or usocket:socket-error #+sbcl sb-bsd-sockets:socket-error) () nil)))))
 
 (defun %write-octets-within (conn octets)
   "Write OCTETS to CONN's stream. On a live socket whose writes are bounded
-(%WRITE-WINDOW), they go in chunks of *WRITE-CHUNK*, and a broker that
-takes none of a chunk for that long and sent nothing meanwhile (it stopped
-reading and is gone: a paused container, a host gone without an RST) is
-gone: the socket is dropped and AMQP-TRANSPORT-ERROR signalled, rather than
-the write blocking until the peer lets go (pika: AMQPHeartbeatTimeout). A
-broker that stops reading but keeps sending (RabbitMQ under a resource
-alarm: Connection.Blocked, then heartbeats) is waited for, as pika's
-heartbeat checker counts octets received; what it sent is read later
-(%PENDING-INPUT). On SBCL the socket is non-blocking (OPEN-AMQP-CONNECTION),
-so SB-SYS:WITH-DEADLINE bounds each chunk, plain or TLS; on Windows each
-chunk first waits for the socket to be writable (%SOCKET-WRITABLE-WITHIN-P).
-During the handshake, the connect timeout is the bound, whatever the
-broker sends. → the number of octets."
+(%WRITE-WINDOW), they go in chunks of *WRITE-CHUNK*, each under
+WITH-IO-DEADLINE of that window, and a broker that takes none of a chunk
+for that long and sent nothing meanwhile (it stopped reading and is gone: a
+paused container, a host gone without an RST) is gone: the socket is
+dropped and AMQP-TRANSPORT-ERROR signalled, rather than the write blocking
+until the peer lets go (pika: AMQPHeartbeatTimeout). A broker that stops
+reading but keeps sending (RabbitMQ under a resource alarm:
+Connection.Blocked, then heartbeats) is waited for, as pika's heartbeat
+checker counts octets received: the IO-TIMEOUT of the write (an
+IO-WRITE-TIMEOUT from the DEADLINE-STREAM, or the :WAIT timeout of a TLS
+write on SBCL) is answered with IO-SOCKET:EXTEND-DEADLINE by another window
+whenever the broker sent octets since the last look (%PENDING-INPUT); what
+it sent is read later. During the handshake, the connect timeout is the
+bound, whatever the broker sends. → the number of octets."
   (let ((stream (amqp-connection-stream conn))
         (n (length octets)))
     (if (not (and (%connection-socket conn) (%write-window conn)))
@@ -533,50 +486,41 @@ broker sends. → the number of octets."
             (loop for start from 0 below n by *write-chunk*
                   for end = (min n (+ start *write-chunk*))
                   do (let ((window (or (%write-window conn) 0)))
-                       #+(and sbcl win32)
-                       (loop until (%socket-writable-within-p conn window)
-                             unless (broker-sent-p)
-                               do (%drop-socket conn)
-                                  (error 'amqp-transport-error
-                                         :message (format nil "~A: ~A within ~,1F s"
-                                                          (%endpoint conn) (what) window)))
                        (%call-with-deadline
                         window (%endpoint conn) (what)
                         (lambda ()
-                          (handler-bind (#+sbcl
-                                         (sb-sys:deadline-timeout
-                                           (lambda (c)
-                                             (when (broker-sent-p)
-                                               (let ((defer (find-restart 'sb-sys:defer-deadline c)))
-                                                 (when defer (invoke-restart defer window)))))))
-                            (write-sequence octets stream :start start :end end)
-                            (force-output stream)))
-                        :conn conn)))
+                          (write-sequence octets stream :start start :end end)
+                          (force-output stream))
+                        :conn conn
+                        :on-timeout (lambda (c)
+                                      (when (and (member (io-socket:io-timeout-operation c)
+                                                         '(:write :wait))
+                                                 (broker-sent-p))
+                                        (io-socket:extend-deadline window c))))))
             n)))))
 
 (defun %readable-within-p (conn seconds)
-  "Does the broker on CONN's socket send something within SECONDS? Plain
-TCP waits on the socket. TLS polls the TLS stream's own non-blocking
-LISTEN: usocket's WAIT-FOR-INPUT calls LISTEN on the socket's stream, and
-on SBCL that reads the descriptor into the socket stream's buffer, but
-under TLS those octets are OpenSSL's."
+  "Does the broker on CONN's socket send something within SECONDS (and
+before IO-SOCKET:*IO-DEADLINE*)? Plain TCP waits on the DEADLINE-STREAM
+(IO-SOCKET:WAIT-READABLE). TLS polls the TLS stream's own non-blocking
+LISTEN: a readable descriptor does not mean a whole TLS record, and octets
+OpenSSL already decrypted leave the descriptor quiet."
   (let ((stream (amqp-connection-stream conn)))
     (cond
-     ((listen stream) t)
-     ((typep stream 'cl+ssl::ssl-stream)
-      (loop with end = (+ (get-internal-real-time)
-                          (round (* seconds internal-time-units-per-second)))
-            for nap = 0.001 then (min 0.05 (* 2 nap))
-            for left = (/ (- end (get-internal-real-time)) internal-time-units-per-second)
-            unless (plusp left)
-              return nil
-            do (sleep (min nap left))
-            when (listen stream)
-              return t))
-     (t
-      (and (usocket:wait-for-input (%connection-socket conn) :timeout (float seconds)
-                                                             :ready-only t)
-           t)))))
+      ((listen stream) t)
+      ((typep stream 'cl+ssl::ssl-stream)
+       (loop with end = (+ (get-internal-real-time)
+                           (round (* seconds internal-time-units-per-second)))
+             for nap = 0.001 then (min 0.05 (* 2 nap))
+             for left = (/ (- end (get-internal-real-time)) internal-time-units-per-second)
+             unless (plusp left)
+               return nil
+             do (sleep (min nap left))
+             when (listen stream)
+               return t))
+      ((typep stream 'io-socket:deadline-stream)
+       (io-socket:wait-readable stream :timeout (max 0 seconds)))
+      (t nil))))
 
 (defun %wait-for-frame (conn)
   "On a live connection with heartbeats, wait until the broker sends its
@@ -586,8 +530,7 @@ broker for two heartbeat intervals means it or the network is gone (AMQP
 0-9-1 4.2.7; pika's heartbeat timeout): the socket is dropped and
 AMQP-TRANSPORT-ERROR signalled instead of waiting forever. The wait ends
 at *READ-DEADLINE* too (the handshake's CONNECT-TIMEOUT), with \"no AMQP
-handshake\": usocket's WAIT-FOR-INPUT is a select that SBCL's deadlines do
-not interrupt. Without heartbeats (:heartbeat 0) a read waits as long as it
+handshake\". Without heartbeats (:heartbeat 0) a read waits as long as it
 takes (bounded by %READ-FRAME-WITHIN)."
   (let ((interval (amqp-connection-heartbeat conn)))
     (when (and (%connection-socket conn) (plusp interval))
@@ -1041,10 +984,10 @@ print the URL with the password masked (amqp://user:***@host)."
 ;;; --- open / close ----------------------------------------------------------
 
 (defun open-amqp-connection (&rest args
-                                   &key url host port user password vhost tls
-                                   (tls-verify :required) heartbeat (frame-max 131072)
-                                   (channel-max 0) (channel 1) (locale "en_US")
-                                   client-properties (connect-timeout 10) blocked-connection-timeout)
+                             &key url host port user password vhost tls
+                               (tls-verify :required) heartbeat (frame-max 131072)
+                               (channel-max 0) (channel 1) (locale "en_US")
+                               client-properties (connect-timeout 10) blocked-connection-timeout)
   "Connect to a broker and run the handshake. → an AMQP-CONNECTION that owns
 its socket, with CHANNEL open.
 HOST (\"127.0.0.1\"; an IPv6 address with or without brackets), PORT (5672,
@@ -1056,6 +999,10 @@ TCP connect, and then the TLS and AMQP handshakes together; it is not a
 read timeout afterwards (heartbeats are, see %WAIT-FOR-FRAME).
 BLOCKED-CONNECTION-TIMEOUT (seconds, NIL: none) bounds how long a publish
 waits for the broker to lift a Connection.Blocked (AMQP-BLOCKED-TIMEOUT).
+The socket is an IO-SOCKET:DEADLINE-STREAM (non-blocking, on every OS):
+CONNECT-TIMEOUT is its idle read and write window during the handshake,
+two heartbeat intervals after it (none with :heartbeat 0). TLS runs cl+ssl
+over its descriptor (its own usocket stream where io-socket has none).
 Signals AMQP-TRANSPORT-ERROR (refused, timed out, TLS, a peer that does not
 speak AMQP 0-9-1) or AMQP-CONNECTION-CLOSED (bad login 403, vhost 530),
 both MQ-CONNECTION-ERRORs."
@@ -1069,68 +1016,63 @@ both MQ-CONNECTION-ERRORs."
              (port (opt :port (if tls 5671 5672)))
              (endpoint (%host-port host port))
              (socket (%with-transport-errors (endpoint)
-                       ;; On SBCL usocket's :TIMEOUT is also the stream's read
-                       ;; timeout unless :READ-TIMEOUT says otherwise.
-                       (let ((socket (usocket:socket-connect host port
-                                                             :element-type '(unsigned-byte 8)
-                                                             :timeout connect-timeout
-                                                             #+sbcl :read-timeout #+sbcl nil
-                                                             :nodelay t)))
-                         ;; Non-blocking, a full socket buffer makes SBCL wait
-                         ;; in WAIT-UNTIL-FD-USABLE, which SB-SYS:WITH-DEADLINE
-                         ;; bounds; a blocking write(2) it does not
-                         ;; (%WRITE-OCTETS-WITHIN). Windows waits for
-                         ;; writability instead.
-                         #+(and sbcl (not win32))
-                         (setf (sb-bsd-sockets:non-blocking-mode (usocket:socket socket)) t)
-                         socket)))
+                       (io-socket:socket-connect host port
+                                                 :connect-timeout connect-timeout
+                                                 :read-timeout connect-timeout
+                                                 :write-timeout connect-timeout)))
              (conn nil)
              (done nil))
         (unwind-protect
-            (%with-transport-errors (endpoint)
-              ;; Two bounds, one deadline: SB-SYS:WITH-DEADLINE for the TLS
-              ;; handshake and SBCL's waits, *READ-DEADLINE* for frame reads
-              ;; that it does not bound (%READ-FRAME-WITHIN).
-              (let ((*read-deadline* (and connect-timeout
-                                          (+ (get-internal-real-time)
-                                             (round (* connect-timeout
-                                                       internal-time-units-per-second))))))
-                (%call-with-deadline
-                 connect-timeout endpoint "no AMQP handshake"
-                 (lambda ()
-                   (let ((stream (if tls
-                                     (cl+ssl:make-ssl-client-stream (usocket:socket-stream socket)
-                                                                    :hostname host
-                                                                    :verify tls-verify)
-                                     (usocket:socket-stream socket))))
-                     (setf conn (make-instance 'amqp-connection
-                                               :stream stream :socket socket
-                                               :host host :port port :channel channel
-                                               :blocked-timeout blocked-connection-timeout))
-                     ;; A malformed frame before the handshake is done means the
-                     ;; peer is no AMQP 0-9-1 broker (a TLS port spoken to in
-                     ;; plain, an HTTP port): a connection error, as a refused
-                     ;; connect is.
-                     (handler-case
-                         (%handshake conn :user (opt :user "guest") :password (opt :password "guest")
-                                          :vhost (opt :vhost "/") :heartbeat heartbeat
-                                          :frame-max frame-max :channel-max channel-max
-                                          :locale locale :client-properties client-properties)
-                       (amqp-frame-error (e)
-                         (error 'amqp-transport-error
-                                :message (format nil "~A: not an AMQP 0-9-1 broker (~A)"
-                                                 endpoint (mq-protocol:mq-error-message e))
-                                :cause e)))
-                     (setf done t)
-                     conn)))))
+             (%with-transport-errors (endpoint)
+               ;; One deadline, two views: WITH-IO-DEADLINE (%CALL-WITH-DEADLINE)
+               ;; bounds every wait, the TLS handshake's included; *READ-DEADLINE*
+               ;; tells the frame reads and writes that the handshake is on, so
+               ;; a timeout says "no AMQP handshake".
+               (let ((*read-deadline* (and connect-timeout
+                                           (+ (get-internal-real-time)
+                                              (round (* connect-timeout
+                                                        internal-time-units-per-second))))))
+                 (%call-with-deadline
+                  connect-timeout endpoint "no AMQP handshake"
+                  (lambda ()
+                    (let ((stream (if tls
+                                      (cl+ssl:make-ssl-client-stream
+                                       (or (io-socket:deadline-stream-fd socket)
+                                           (usocket:socket-stream
+                                            (io-socket:deadline-stream-socket socket)))
+                                       :hostname host
+                                       :verify tls-verify)
+                                      socket)))
+                      (setf conn (make-instance 'amqp-connection
+                                                :stream stream :socket socket
+                                                :host host :port port :channel channel
+                                                :blocked-timeout blocked-connection-timeout))
+                      ;; A malformed frame before the handshake is done means the
+                      ;; peer is no AMQP 0-9-1 broker (a TLS port spoken to in
+                      ;; plain, an HTTP port): a connection error, as a refused
+                      ;; connect is.
+                      (handler-case
+                          (%handshake conn :user (opt :user "guest") :password (opt :password "guest")
+                                           :vhost (opt :vhost "/") :heartbeat heartbeat
+                                           :frame-max frame-max :channel-max channel-max
+                                           :locale locale :client-properties client-properties)
+                        (amqp-frame-error (e)
+                          (error 'amqp-transport-error
+                                 :message (format nil "~A: not an AMQP 0-9-1 broker (~A)"
+                                                  endpoint (mq-protocol:mq-error-message e))
+                                 :cause e)))
+                      ;; After the handshake the idle windows are the heartbeat's.
+                      (let* ((interval (amqp-connection-heartbeat conn))
+                             (window (and (plusp interval) (* 2 interval))))
+                        (setf (io-socket:deadline-stream-read-timeout socket) window
+                              (io-socket:deadline-stream-write-timeout socket) window))
+                      (setf done t)
+                      conn)))))
           (unless done
             (if conn
                 (%drop-socket conn)
-                (handler-case (usocket:socket-close socket)
+                (handler-case (close socket :abort t)
                   ((or stream-error usocket:socket-error) () nil)))))))))
-
-(defvar *close-timeout* 5
-  "Seconds CLOSE waits in all for the broker's Close-Ok (%WAIT-FOR-CLOSE-OK).")
 
 (defun %wait-for-close-ok (conn)
   "Read until Close-Ok (or the broker's own Close) after our Connection.Close.
@@ -1158,23 +1100,27 @@ ignores)."
 
 (defun close-amqp-connection (connection &key (reply-code 200) (reply-text "Goodbye") abort)
   "Close CONNECTION: Connection.Close, wait for Close-Ok, release the socket
-(ABORT: just release it). → T if it was open."
+(ABORT: just release it, resetting the connection). The socket closes
+normally only after the broker's Close-Ok; otherwise it is reset, so CLOSE
+never waits for a broker that stopped reading (%DROP-SOCKET). → T if it was
+open."
   (bt2:with-recursive-lock-held ((%connection-lock connection))
     (unless (amqp-connection-closed-p connection)
-      (unless abort
-        ;; Best effort: the broker may already be gone, and the socket is
-        ;; released either way.
-        (handler-case
-            (progn
-              (write-amqp-method connection :connection-close
-                                 :channel 0 :reply-code reply-code :reply-text reply-text
-                                 :class-id 0 :method-id 0)
-              (when (%connection-socket connection)
-                (%wait-for-close-ok connection)))
-          ((or mq-protocol:mq-error stream-error usocket:socket-error
-               cl+ssl::cl+ssl-error)
-            () nil)))
-      (%drop-socket connection)
+      (let ((clean nil))
+        (unless abort
+          ;; Best effort: the broker may already be gone, and the socket is
+          ;; released either way.
+          (handler-case
+              (progn
+                (write-amqp-method connection :connection-close
+                                   :channel 0 :reply-code reply-code :reply-text reply-text
+                                   :class-id 0 :method-id 0)
+                (setf clean (or (null (%connection-socket connection))
+                                (%wait-for-close-ok connection))))
+            ((or mq-protocol:mq-error stream-error usocket:socket-error
+                 cl+ssl::cl+ssl-error)
+                () nil)))
+        (%drop-socket connection :abort (not clean)))
       t)))
 
 (defmethod close ((connection amqp-connection) &key abort)

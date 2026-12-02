@@ -85,22 +85,12 @@
           (format nil "an mq-connection-error (got ~S: ~A)" (and e (type-of e)) e))
       (bt2:join-thread thread))))
 
-;;; SBCL's deadlines do not bound a plain socket read on Windows; there the
-;;; frame reads wait for each octet instead (*BYTE-WISE-DEADLINE-READS*).
-;;; These run that path on every OS.
+;;; Frame reads go through io-socket's DEADLINE-STREAM: one path, bounded on
+;;; every OS. Before 0.4.0 Windows read a plain socket octet by octet and
+;;; the SB-SYS:WITH-DEADLINE cases of these tests were skipped there.
 
-(defmacro with-reads ((mode) &body body)
-  "Run BODY with frame reads in MODE, :BYTE-WISE or :DEADLINE. :DEADLINE is
-skipped on Windows: SBCL's with-deadline does not bound a plain socket read
-there, which is why the backend reads byte-wise on Windows."
-  `(if (and (eq ,mode :deadline) (uiop:os-windows-p))
-       (skip "with-deadline does not bound plain socket reads on Windows (byte-wise reads are used there)")
-       (let ((mq-backend-amqp::*byte-wise-deadline-reads* (eq ,mode :byte-wise)))
-         ,@body)))
-
-(deftest-parametrize a-frame-cut-short-fails-in-either-read-mode
-    ((mode) (:byte-wise) (:deadline))
-  (with-reads (mode)
+(deftest a-frame-cut-short-fails-on-every-os
+  (let ((mode :io-socket))
     (multiple-value-bind (port thread)
         (%serve-once (lambda (srv socket)
                        (declare (ignore socket))
@@ -120,9 +110,8 @@ there, which is why the backend reads byte-wise on Windows."
         (close b)
         (bt2:join-thread thread)))))
 
-(deftest-parametrize a-close-ok-cut-short-gives-up-in-either-read-mode
-    ((mode) (:byte-wise) (:deadline))
-  (with-reads (mode)
+(deftest a-close-ok-cut-short-gives-up-on-every-os
+  (let ((mode :io-socket))
     (multiple-value-bind (port thread)
         (%serve-once (lambda (srv socket)
                        (declare (ignore socket))
@@ -138,9 +127,8 @@ there, which is why the backend reads byte-wise on Windows."
             (format nil "~S: close returns within about 5 s (~,1F s)" mode (%seconds-since start)))
         (bt2:join-thread thread)))))
 
-(deftest-parametrize a-silent-plain-server-fails-the-connect-in-either-read-mode
-    ((mode) (:byte-wise) (:deadline))
-  (with-reads (mode)
+(deftest a-silent-plain-server-fails-the-connect-on-every-os
+  (let ((mode :io-socket))
     (multiple-value-bind (port thread)
         (%serve-once (lambda (srv socket)
                        (declare (ignore srv socket))
@@ -157,9 +145,9 @@ there, which is why the backend reads byte-wise on Windows."
         (ok (< waited 4) (format nil "~S: within the 2 s connect-timeout (~,1F s)" mode waited))
         (bt2:join-thread thread)))))
 
-(deftest live-byte-wise-reads-carry-a-large-message
+(deftest live-reads-carry-a-large-message
   (with-broker ()
-    (with-reads (:byte-wise)
+    (progn
       (mq-backend-amqp:with-amqp-backend (b :host (%host) :port (%port)
                                             :user (%user) :password (%password) :heartbeat 5)
         (let ((q (mq-backend-amqp:amqp-declare-queue b "" :exclusive t :auto-delete t))
@@ -167,7 +155,7 @@ there, which is why the backend reads byte-wise on Windows."
           (mq-protocol:publish b q (mq-protocol:make-mq-message :payload big))
           (let ((got (first (mq-protocol:poll-messages b q :timeout 3))))
             (ok (and got (equalp big (mq-protocol:mq-message-payload got)))
-                "a 400 000-byte message read octet by octet under heartbeat deadlines")
+                "a 400 000-byte message read under heartbeat deadlines")
             (when got (mq-protocol:ack b got))))))))
 
 (deftest another-channels-close-is-not-this-requests-answer
