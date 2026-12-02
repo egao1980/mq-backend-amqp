@@ -10,3 +10,108 @@ on:
 jobs:
   test:
     uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+
+  # The live tests (tests/connect-test.lisp, session-test.lisp,
+  # heartbeat-test.lisp) skip without a broker. This job runs them against
+  # a real RabbitMQ, plain AMQP and AMQPS, and fails if any of them skipped.
+  # On the VM, not the ci-base container: the TLS tests dial 127.0.0.1.
+  live-rabbitmq:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MQ_AMQP_TEST_HOST: 127.0.0.1
+      MQ_AMQP_TEST_PORT: "15673"
+      MQ_AMQP_TEST_USER: guest
+      MQ_AMQP_TEST_PASSWORD: guest
+      MQ_AMQP_TEST_TLS_PORT: "5671"
+    steps:
+      - uses: actions/checkout@v5
+
+      # docker run, not a service container: the TLS listener needs the
+      # certificates and rabbitmq.conf mounted before the broker starts.
+      - name: Start RabbitMQ (plain 5672 → 15673, TLS 5671)
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/rabbitmq"
+          mkdir -p "$d/certs"
+          cd "$d/certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=mq-backend-amqp test CA" \
+            -keyout ca.key -out ca.pem
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server.key -out server.csr
+          printf 'subjectAltName=IP:127.0.0.1,IP:::1,DNS:localhost\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile ext.cnf -out server.pem
+          chmod 0644 ./*.pem server.key
+          # Our own rabbitmq.conf replaces the image's, which is where
+          # loopback_users.guest = false comes from: guest arrives from the
+          # docker bridge, not loopback. Clients present no certificate.
+          cat > "$d/rabbitmq.conf" <<'CONF'
+          loopback_users.guest = false
+          listeners.tcp.default = 5672
+          listeners.ssl.default = 5671
+          ssl_options.cacertfile = /etc/rabbitmq/certs/ca.pem
+          ssl_options.certfile = /etc/rabbitmq/certs/server.pem
+          ssl_options.keyfile = /etc/rabbitmq/certs/server.key
+          ssl_options.verify = verify_none
+          ssl_options.fail_if_no_peer_cert = false
+          CONF
+          docker run -d --name rabbitmq -p 15673:5672 -p 5671:5671 \
+            -v "$d/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro" \
+            -v "$d/certs:/etc/rabbitmq/certs:ro" \
+            rabbitmq:3
+          echo "MQ_AMQP_TEST_CA=$d/certs/ca.pem" >> "$GITHUB_ENV"
+
+      - uses: egao1980/cl-repository/.github/actions/setup-lisp@main
+        id: lisp
+
+      - uses: egao1980/cl-repository/.github/actions/ci@main
+        with:
+          phase: install
+          system: mq-backend-amqp
+
+      - name: Wait for RabbitMQ
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            if docker exec rabbitmq rabbitmq-diagnostics -q check_port_listener 5672 >/dev/null 2>&1 \
+               && docker exec rabbitmq rabbitmq-diagnostics -q check_port_listener 5671 >/dev/null 2>&1; then
+              break
+            fi
+            [[ $i == 60 ]] && { docker logs rabbitmq | tail -80; echo "::error::RabbitMQ not ready"; exit 1; }
+            sleep 2
+          done
+          # From the runner, through the published ports, verifying the CA.
+          timeout 5 bash -c '</dev/tcp/127.0.0.1/15673'
+          echo | openssl s_client -connect 127.0.0.1:5671 -CAfile "$MQ_AMQP_TEST_CA" \
+            -verify_return_error -verify_ip 127.0.0.1 -brief 2>&1 | head -5
+
+      - name: cl-repo test (live)
+        env:
+          CLIENT_DIR: ${{ steps.lisp.outputs.client-dir }}
+        run: |
+          set -o pipefail
+          sh "${CLIENT_DIR%/}/roswell/cl-repo" test --system mq-backend-amqp 2>&1 | tee "$RUNNER_TEMP/test.log"
+
+      # A live test that skips would leave the job green with no broker
+      # behind it; its skip message is in the transcript.
+      - name: No live test skipped
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/test.log"
+          [[ -s "$log" ]] || { echo "::error::no test transcript"; exit 1; }
+          if grep -nE 'no RabbitMQ at|MQ_AMQP_TEST_TLS_PORT|does not answer on ::1' "$log"; then
+            echo "::error::live tests skipped (see above)"
+            exit 1
+          fi
+          echo "live tests run: $(grep -cE '^ *[✓×] .*LIVE-|^ *[✓×] live-' "$log" || true)"
+
+      - name: Broker log
+        if: failure()
+        run: docker logs rabbitmq 2>&1 | tail -100
