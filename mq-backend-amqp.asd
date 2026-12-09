@@ -1,7 +1,7 @@
 (defsystem "mq-backend-amqp"
   :version "0.4.1"
   :description "Pure CL AMQP 0-9-1 backend for mq-protocol: framing, handshake (SASL PLAIN), heartbeats, Basic.Get, TLS through cl-stack-ssl (RabbitMQ target)"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   ;; binary-protocol 0.1.1 unpacks IEEE infinity / NaN (binary-protocol#5);
   ;; quri 0.7.2 parses userinfo before an IPv6 literal (cl-stack-systems#85);
