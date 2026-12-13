@@ -155,7 +155,7 @@ as (name wire-tag multiple)."
       (%scripted (apply #'%frames (append (%deliver "cl-stack.ctag.1" 1 "m1")
                                           (list (%declare-ok "q")))))
     (let ((b (mq-backend-amqp:make-amqp-backend :connection conn)))
-      (mq-protocol:subscribe b "q" (lambda (m) (declare (ignore m))) :no-ack t :no-wait t)
+      (mq-protocol:subscribe b "q" nil :no-ack t :no-wait t)
       (mq-backend-amqp:amqp-declare-queue b "q")
       (let ((m (first (mq-backend-amqp::%take-pending conn "q" 1))))
         (%written out)

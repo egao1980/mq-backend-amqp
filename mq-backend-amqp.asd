@@ -1,6 +1,6 @@
 (defsystem "mq-backend-amqp"
-  :version "0.4.1"
-  :description "Pure CL AMQP 0-9-1 backend for mq-protocol: framing, handshake (SASL PLAIN), heartbeats, Basic.Get, TLS through cl-stack-ssl (RabbitMQ target)"
+  :version "0.5.0"
+  :description "Pure CL AMQP 0-9-1 backend for mq-protocol: framing, handshake (SASL PLAIN), heartbeats, Basic.Get, push delivery to subscribe handlers, TLS through cl-stack-ssl (RabbitMQ target)"
   :author "Nikolai Matiushev"
   :license "MIT"
   ;; binary-protocol 0.1.1 unpacks IEEE infinity / NaN (binary-protocol#5);
@@ -18,7 +18,8 @@
                (:file "frames")
                (:file "connection")
                (:file "session")
-               (:file "backend"))
+               (:file "backend")
+               (:file "dispatch"))
   :in-order-to ((test-op (test-op "mq-backend-amqp/tests"))))
 
 (defsystem "mq-backend-amqp/tests"
@@ -43,7 +44,8 @@
                (:file "adversarial-r5-test")
                (:file "adversarial-r6-test")
                (:file "release-022-test")
-               (:file "leftovers-014-test"))
+               (:file "leftovers-014-test")
+               (:file "dispatch-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))

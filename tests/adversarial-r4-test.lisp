@@ -176,7 +176,7 @@ AMQP-CONNECTION over the server end of the TLS stream, and the socket.
       (mq-backend-amqp:with-amqp-backend (b :host (%host) :port (%port)
                                             :user (%user) :password (%password))
         (mq-backend-amqp:amqp-declare-queue b q)
-        (mq-protocol:subscribe b q (lambda (m) (declare (ignore m))))
+        (mq-protocol:subscribe b q nil)
         (mq-protocol:publish b q (mq-protocol:make-mq-message :payload "m1"))
         (setf m1 (first (mq-protocol:poll-messages b q :timeout 2)))
         ;; The broker pushes m2 to the consumer; nothing reads it yet.

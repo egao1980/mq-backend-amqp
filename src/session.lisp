@@ -209,7 +209,8 @@ excepted, see %RETIRED-P), and its consumers are gone."
     (setf (%cs-open-p state) nil
           (%cs-offset state) (%cs-max-tag state)
           (%cs-consumers state) '()
-          (%cs-no-ack state) '())
+          (%cs-no-ack state) '()
+          (%cs-handlers state) '())
     (clrhash (%cs-unsettled state))
     (setf (%pending-deliveries conn)
           (remove-if (lambda (m) (%retired-p conn m)) (%pending-deliveries conn)))))

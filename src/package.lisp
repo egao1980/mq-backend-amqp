@@ -100,6 +100,20 @@
            #:amqp-stale-delivery-tag
            #:amqp-stale-delivery-reason
            #:amqp-blocked-timeout
-           #:amqp-connection-blocked-timeout))
+           #:amqp-connection-blocked-timeout
+           #:amqp-process-events
+           #:amqp-start-consuming
+           #:amqp-stop-consuming
+           #:amqp-unsubscribe
+           #:amqp-backend-dispatch-error
+           #:amqp-handler-error
+           #:amqp-handler-error-cause
+           #:amqp-handler-error-delivery
+           #:amqp-handler-error-subscription
+           #:requeue-delivery
+           #:reject-delivery
+           #:skip-delivery
+           #:amqp-handler-warning
+           #:amqp-handler-warning-action))
 
 (in-package #:mq-backend-amqp)

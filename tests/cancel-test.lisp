@@ -35,7 +35,7 @@
       (unwind-protect
            (progn
              (mq-backend-amqp:amqp-declare-queue b q :auto-delete nil)
-             (mq-protocol:subscribe b q (lambda (m) (declare (ignore m))))
+             (mq-protocol:subscribe b q nil)
              ;; Another client (or an operator) deletes the queue; RabbitMQ
              ;; cancels b's consumer with a Basic.Cancel to b.
              (mq-backend-amqp:amqp-rpc (mq-backend-amqp:amqp-backend-connection admin)
