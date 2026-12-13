@@ -63,7 +63,7 @@ Pure Common Lisp **AMQP 0-9-1** backend for [`mq-protocol`](https://github.com/e
   - A multiple ack or nack of a delivery is sent with the highest unsettled tag up to it, never with one already settled (the broker would close the channel for that). It is refused (an `mq-error`) while it would also cover a delivery read but not handed out yet, one kept for a poll of another queue for instance.
   - A multiple ack or nack with an integer tag above every delivery handed out is refused (an `mq-error`): it would settle deliveries still in the socket. A single one is sent as given.
   - `(ack backend 0 :multiple t)` acks every delivery handed out and still unsettled, and nothing else. It is one multiple ack up to the first delivery not handed out, then single acks for those after it. It is never wire tag 0, which would also settle deliveries still in the socket.
-- `subscribe` → `Basic.Consume`, waiting for `Consume-Ok`. Deliveries that arrive while the backend waits for a reply are kept and handed out by `poll-messages` of the consumer's queue; there is no push dispatch loop yet (#5).
+- `subscribe destination handler` → `Basic.Consume`, waiting for `Consume-Ok`. The handler gets each delivery (see **Push delivery**). A `nil` handler is a pull consumer: its deliveries are handed out by `poll-messages` of its queue.
   - Consumer tags are channel-local: a consumer is known on its own channel until the broker cancels it or the channel closes, and its tag can then be used again.
   - `:prefetch n` sends `Basic.Qos` first. RabbitMQ then has at most n unacked deliveries out on the channel. Without it, the broker pushes the whole queue, and a consumer that is not polled holds all of it in memory.
 - **Strings are UTF-8**, as AMQP 0-9-1 says: queue and exchange names, routing keys, the vhost, `correlation-id` and string headers. A queue named `café` is `63 61 66 C3 A9` on the wire, as in pika. A string from the broker that is not UTF-8 is read one character per octet rather than failing.
@@ -71,6 +71,26 @@ Pure Common Lisp **AMQP 0-9-1** backend for [`mq-protocol`](https://github.com/e
 - `amqp-rpc connection method replies &rest fields` for anything else in the method table.
 
 The method table covers Connection, Channel, Exchange, Queue, Basic, Confirm and Tx of 0-9-1, with RabbitMQ's extensions (`exchange.bind`, `connection.blocked`), every `-Ok` reply included. Field tables (headers, arguments) carry every RabbitMQ type, including `f` / `d` (single- / double-float) and `D` (decimal, read as a rational: pika's `Decimal("1.23")` is `123/100`); an unknown type octet is an `amqp-frame-error`. A field array (`A`, e.g. RabbitMQ's `x-death`) decodes to a simple vector (`#()` when empty), and any vector that is not a string or an `(unsigned-byte 8)` vector encodes as one, so a dead-lettered message's headers can be published again; lists stay tables, octet vectors stay `x`.
+
+## Push delivery
+
+pika: `basic_consume(on_message_callback=…)` + `start_consuming()` / `process_data_events()`.
+
+```lisp
+(mq-backend-amqp:with-amqp-backend (b :url "amqp://guest:guest@127.0.0.1/")
+  (stack-mq:subscribe b "orders"
+                      (lambda (m) (format t "got ~A~%" (stack-mq:mq-message-payload m)))
+                      :prefetch 10)
+  ;; A dispatch thread calls the handler and acks after it.
+  (sleep 10))  ; CLOSE stops the thread and joins it
+```
+
+- `:dispatch :thread` (default): one dispatch thread per backend, started by the first `subscribe` with a handler. It ends on `amqp-stop-consuming`, `amqp-unsubscribe` of the last handler, `close`, or when the broker cancels the last consumer. Plain TCP waits on the socket without the connection lock, so other threads publish meanwhile.
+- `:dispatch :manual`: drive it yourself. `amqp-process-events backend &key timeout` dispatches what arrived (waiting up to `timeout` s) → count. `amqp-start-consuming backend` loops until `amqp-stop-consuming` or no handler is left.
+- Handlers run with no lock held: they may publish, ack, nack. After a handler returns the delivery is acked (`:auto-ack t`), unless it settled the delivery itself. `:no-ack` consumers settle nothing.
+- Handler errors: `:on-error :requeue` (default) or `:reject` warns `amqp-handler-warning`, then nacks with or without requeue. `:on-error :signal` signals `amqp-handler-error` (an `mq-error`, `cause` / `delivery` / `subscription`) from inside the handler's extent. Both offer restarts `requeue-delivery`, `reject-delivery`, `skip-delivery` (functions of the same names invoke them). An unhandled error stops a dispatch thread; it is kept in `amqp-backend-dispatch-error`.
+- `amqp-unsubscribe backend subscription` → `Basic.Cancel` / `Cancel-Ok`. Deliveries read but not dispatched yet are nacked with requeue; a no-ack consumer's are returned (as pika's `basic_cancel`). mq-protocol has no `unsubscribe` yet.
+- A `nil` handler keeps the old pull behaviour; `poll-messages` never hands out a delivery of a consumer with a handler.
 
 ## Errors
 

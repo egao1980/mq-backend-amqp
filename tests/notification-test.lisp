@@ -78,7 +78,7 @@
            (let ((tag (mq-protocol:mq-subscription-tag
                        (progn
                          (mq-backend-amqp:amqp-declare-queue b q :auto-delete nil)
-                         (mq-protocol:subscribe b q (lambda (m) (declare (ignore m))))))))
+                         (mq-protocol:subscribe b q nil)))))
              (mq-backend-amqp:amqp-rpc (mq-backend-amqp:amqp-backend-connection admin)
                                        :queue-delete '(:queue-delete-ok)
                                        :channel 1 :reserved-1 0 :queue q

@@ -51,7 +51,7 @@
             (mq-backend-amqp:amqp-declare-queue b qa :auto-delete nil)
             (mq-backend-amqp:amqp-declare-queue b qb :exclusive t)
             (mq-backend-amqp:amqp-declare-queue b qc :exclusive t)
-            (mq-protocol:subscribe b qa (lambda (m) (declare (ignore m))))
+            (mq-protocol:subscribe b qa nil)
             (mq-protocol:publish b qb (mq-protocol:make-mq-message :payload "for-b"))
             (mq-backend-amqp:amqp-rpc (mq-backend-amqp:amqp-backend-connection admin)
                                       :queue-delete '(:queue-delete-ok)
@@ -79,7 +79,7 @@
           (progn
             (mq-backend-amqp:amqp-declare-queue b qa :exclusive t)
             (mq-backend-amqp:amqp-declare-queue b qb :exclusive t)
-            (mq-protocol:subscribe b qa (lambda (m) (declare (ignore m))))
+            (mq-protocol:subscribe b qa nil)
             (mq-protocol:publish b qa (mq-protocol:make-mq-message :payload "for-a"))
             (mq-protocol:publish b qb (mq-protocol:make-mq-message :payload "for-b"))
             (sleep 0.3)

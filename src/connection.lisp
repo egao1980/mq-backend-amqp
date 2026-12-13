@@ -60,8 +60,10 @@ is the highest one handed out. CLOSE is a broker Channel.Close read while
 another channel's reply was awaited, as (reply-code reply-text class-id
 method-id), until an operation on this channel reports it. Consumer tags
 are channel-local too: CONSUMERS is (consumer-tag . queue) for each live
-consumer on the channel, NO-ACK the tags of those that are no-ack; a
-consumer leaves both when the broker cancels it or the channel closes.
+consumer on the channel, NO-ACK the tags of those that are no-ack, HANDLERS
+(consumer-tag . %CONSUMER) for those whose deliveries are dispatched to a
+handler (SUBSCRIBE with one); a consumer leaves all three when the broker
+cancels it, AMQP-UNSUBSCRIBE cancels it, or the channel closes.
 STRAY-CLOSE-OK: our Channel.Close crossed the broker's, which answered it;
 the broker's Close-Ok for ours may still come and is no one's reply, so the
 next method on the channel is skipped if it is a Close-Ok (%NEXT-FRAME)."
@@ -72,6 +74,7 @@ next method on the channel is skipped if it is a Close-Ok (%NEXT-FRAME)."
   (close nil)
   (consumers '())
   (no-ack '())
+  (handlers '())
   (stray-close-ok nil))
 
 (defclass amqp-connection ()
@@ -161,11 +164,13 @@ settled on arrival and cannot be acked."
   (setf (%cs-no-ack (%channel-state conn channel)) value))
 
 (defun %forget-consumer (conn channel tag)
-  "The consumer TAG on CONN's CHANNEL is gone (the broker cancelled it):
-its tag may be used again for another queue."
+  "The consumer TAG on CONN's CHANNEL is gone (the broker cancelled it, or
+AMQP-UNSUBSCRIBE): its tag may be used again for another queue, and its
+handler is no longer dispatched to."
   (let ((state (%channel-state conn channel)))
     (setf (%cs-consumers state) (remove tag (%cs-consumers state) :key #'car :test #'equal)
-          (%cs-no-ack state) (remove tag (%cs-no-ack state) :test #'equal))))
+          (%cs-no-ack state) (remove tag (%cs-no-ack state) :test #'equal)
+          (%cs-handlers state) (remove tag (%cs-handlers state) :key #'car :test #'equal))))
 
 (defun %enqueue-delivery (conn message)
   "Add MESSAGE at the end of CONN's pending deliveries in constant time: the

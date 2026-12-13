@@ -191,7 +191,7 @@
 (deftest subscribe-with-prefetch-sends-basic-qos-first
   (multiple-value-bind (conn out) (%scripted (%frames))
     (let ((b (mq-backend-amqp:make-amqp-backend :connection conn)))
-      (mq-protocol:subscribe b "q" (lambda (m) (declare (ignore m))) :no-wait t :prefetch 10)
+      (mq-protocol:subscribe b "q" nil :no-wait t :prefetch 10)
       (let ((w (%written out)))
         (ok (equal '(:basic-qos :basic-consume) (%names w)))
         (ok (eql 10 (getf (%args w :basic-qos) :prefetch-count)))))))

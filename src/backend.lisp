@@ -5,7 +5,15 @@
                :initform nil)
    (channel :initarg :channel :accessor amqp-backend-channel :initform 1)
    (owns-connection :initarg :owns-connection :initform nil
-                    :reader %owns-connection-p))
+                    :reader %owns-connection-p)
+   (dispatcher :initform nil :accessor %dispatcher
+               :documentation "The dispatch thread SUBSCRIBE started (:DISPATCH :THREAD), or NIL.")
+   (stop-requested :initform nil :accessor %stop-requested
+                   :documentation "Set by AMQP-STOP-CONSUMING: the dispatch loop ends after the
+delivery in hand.")
+   (dispatch-error :initform nil :accessor amqp-backend-dispatch-error
+                   :documentation "The error that stopped the dispatch thread (a handler error with
+:ON-ERROR :SIGNAL, a lost connection), or NIL."))
   (:documentation
    "mq-protocol backend over an AMQP 0-9-1 connection. CONNECT-AMQP-BACKEND /
 WITH-AMQP-BACKEND open one to a broker; MAKE-AMQP-BACKEND wraps a given
@@ -36,7 +44,9 @@ connection (Connection.Close, socket released) however BODY exits."
        (close ,var))))
 
 (defmethod close ((backend amqp-backend) &key abort)
-  "Close the connection if the backend opened it. → T if it was open."
+  "Stop dispatching (AMQP-STOP-CONSUMING: the dispatch thread is joined),
+then close the connection if the backend opened it. → T if it was open."
+  (amqp-stop-consuming backend)
   (let ((conn (amqp-backend-connection backend)))
     (and conn (%owns-connection-p backend)
          (close-amqp-connection conn :abort abort))))
@@ -190,22 +200,40 @@ fails instead of being discarded. → the MQ-MESSAGE."
     msg))
 
 (defmethod mq-protocol:subscribe ((backend amqp-backend) destination handler &key
-                                  (consumer-tag "") no-ack no-wait prefetch)
+                                                                               (consumer-tag "") no-ack no-wait prefetch
+                                                                               (dispatch :thread) (auto-ack t) (on-error :requeue))
   "Basic.Consume on queue DESTINATION. On a live connection the broker's
 Consume-Ok is awaited (unless NO-WAIT) and its consumer tag kept; with
 NO-WAIT and no CONSUMER-TAG the client picks the tag (cl-stack.ctag.N, never
 reused on the connection), so every consumer's queue is known. Consumer
 tags are channel-local: the consumer is recorded on the backend's channel,
-until the broker cancels it or the channel closes. Messages delivered to it
-are handed out by POLL-MESSAGES of DESTINATION on that channel. With NO-ACK
-they are settled on arrival, and ACK / NACK of one signals
-AMQP-STALE-DELIVERY. PREFETCH (a count) sends Basic.Qos first: the broker
-then has at most that many unacked deliveries out on the channel, which
-bounds what a consumer of a busy queue holds (without it, RabbitMQ pushes
-everything)."
+until the broker cancels it, AMQP-UNSUBSCRIBE cancels it or the channel
+closes. PREFETCH (a count) sends Basic.Qos first: the broker then has at
+most that many unacked deliveries out on the channel (without it, RabbitMQ
+pushes everything).
+
+HANDLER (a function of one AMQP-DELIVERY) is called with each delivery,
+oldest first, by AMQP-PROCESS-EVENTS. DISPATCH :THREAD (the default) starts
+a dispatch thread for the backend that runs it (one per backend, ended by
+AMQP-STOP-CONSUMING, AMQP-UNSUBSCRIBE of the last handler, or CLOSE);
+:MANUAL leaves it to the caller (AMQP-PROCESS-EVENTS, AMQP-START-CONSUMING).
+After the handler returns the delivery is acked (AUTO-ACK, unless the
+handler acked or nacked it itself). A handler error is AMQP-HANDLER-ERROR,
+with restarts REQUEUE-DELIVERY, REJECT-DELIVERY and SKIP-DELIVERY; when no
+handler of it picks one, ON-ERROR does: :REQUEUE (nack, requeue), :REJECT
+(nack, no requeue: dead-lettered or dropped) or :SIGNAL (the error goes on,
+out of AMQP-PROCESS-EVENTS; a dispatch thread stops and keeps it in
+AMQP-BACKEND-DISPATCH-ERROR). With NO-ACK nothing is settled.
+
+A NIL HANDLER is a pull consumer: its deliveries are handed out by
+POLL-MESSAGES of DESTINATION on the backend's channel. → MQ-SUBSCRIPTION."
+  (check-type handler (or null function symbol))
+  (check-type dispatch (member :thread :manual))
+  (check-type on-error (member :requeue :reject :signal))
   (let ((tag consumer-tag)
         (queue (%dest-string destination))
-        (channel (amqp-backend-channel backend)))
+        (channel (amqp-backend-channel backend))
+        (subscription nil))
     (%with-backend-connection (conn backend)
       (when prefetch
         (check-type prefetch (integer 0 65535))
@@ -227,15 +255,21 @@ everything)."
                              (apply #'amqp-rpc conn :basic-consume '(:basic-consume-ok) args))
                             :consumer-tag))
             (apply #'write-amqp-method conn :basic-consume args))
+        (setf subscription (make-instance 'mq-protocol:mq-subscription
+                                          :destination destination
+                                          :handler handler
+                                          :tag tag))
         (when (and tag (string/= tag ""))
           (%forget-consumer conn channel tag)
           (push (cons tag queue) (%consumer-queues conn channel))
           (when no-ack
-            (push tag (%no-ack-consumers conn channel))))))
-    (make-instance 'mq-protocol:mq-subscription
-                   :destination destination
-                   :handler handler
-                   :tag tag)))
+            (push tag (%no-ack-consumers conn channel)))
+          (when handler
+            (push (cons tag (%make-consumer subscription auto-ack on-error))
+                  (%cs-handlers (%channel-state conn channel)))
+            (when (eq dispatch :thread)
+              (%ensure-dispatcher backend))))))
+    subscription))
 
 (defun amqp-declare-queue (backend queue &key passive durable exclusive auto-delete
                                    arguments)
@@ -442,17 +476,19 @@ CONTINUE (send nothing, → NIL). → MESSAGE."
 (defun %take-pending (conn queue n &optional (channel (amqp-connection-channel conn)))
   "Remove and return up to N delivered messages of QUEUE on CHANNEL from
 CONN's pending list, oldest first. Messages of other queues or channels
-stay; messages whose channel closed since are dropped (the broker requeued
-them). The caller holds the connection lock."
+stay, and so do those of a consumer with a handler (AMQP-PROCESS-EVENTS
+dispatches them); messages whose channel closed since are dropped (the
+broker requeued them). The caller holds the connection lock."
   (let ((taken '()) (kept '()))
     (dolist (msg (%pending-deliveries conn))
       (cond
-       ((%retired-p conn msg))
-       ((and (< (length taken) n)
-             (eql channel (%delivery-channel msg))
-             (equal queue (%delivery-queue conn msg)))
-        (push msg taken))
-       (t (push msg kept))))
+        ((%retired-p conn msg))
+        ((and (< (length taken) n)
+              (eql channel (%delivery-channel msg))
+              (not (%handled-consumer conn msg))
+              (equal queue (%delivery-queue conn msg)))
+         (push msg taken))
+        (t (push msg kept))))
     (setf (%pending-deliveries conn) (nreverse kept))
     (nreverse taken)))
 
