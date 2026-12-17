@@ -110,7 +110,7 @@ them too."
      ;; exports no base condition; CL+SSL-ERROR is its root. io-socket's
      ;; SBCL connect makes its sockets with sb-bsd-sockets, whose own errors
      ;; can escape it (no address family, a name that does not resolve).
-     ((or usocket:socket-error usocket:ns-error stream-error cl+ssl::cl+ssl-error
+     ((or usocket:socket-error usocket:ns-error stream-error cl-stack-ssl:cl+ssl-error
           #+sbcl sb-bsd-sockets:socket-error
           #+sbcl sb-bsd-sockets:name-service-error)
          (e)
@@ -159,7 +159,7 @@ fails."
                (unwind-protect
                     (when (and (streamp stream) (not (eq stream socket)))
                       (handler-case (close stream :abort abort)
-                        ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error) () nil)))
+                        ((or stream-error usocket:socket-error cl-stack-ssl:cl+ssl-error) () nil)))
                  (handler-case (close socket :abort abort)
                    ((or stream-error usocket:socket-error) ()
                      (close socket :abort t))))))
@@ -177,7 +177,7 @@ fails."
 
 (defun %broker-closed-connection (conn method)
   (handler-case (write-amqp-method conn :connection-close-ok :channel 0)
-    ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error mq-protocol:mq-error) () nil))
+    ((or stream-error usocket:socket-error cl-stack-ssl:cl+ssl-error mq-protocol:mq-error) () nil))
   (%drop-socket conn)
   (apply #'error 'amqp-connection-closed :message "Connection.Close" (%close-args method)))
 
@@ -477,7 +477,8 @@ OpenSSL already decrypted leave the descriptor quiet."
   (let ((stream (amqp-connection-stream conn)))
     (cond
       ((listen stream) t)
-      ((typep stream 'cl+ssl::ssl-stream)
+      ((and (%connection-socket conn)
+            (not (eq stream (%connection-socket conn))))
        (loop with end = (+ (get-internal-real-time)
                            (round (* seconds internal-time-units-per-second)))
              for nap = 0.001 then (min 0.05 (* 2 nap))
@@ -572,25 +573,48 @@ for: → (values NIL NIL) when the broker has sent nothing more."
                (:channel-flow (%broker-flow conn frame method))
                (t (return (values frame method)))))))))))
 
-(defun %read-content (conn)
-  "The content header and body frames after Basic.Deliver / Get-Ok / Return.
-Any other frame in between is an unexpected frame (%UNEXPECTED-FRAME).
-→ (values properties body-octets)."
+(defun %read-content (conn &optional channel)
+  "The content header and body frames after Basic.Deliver / Get-Ok / Return
+(on CHANNEL, when given: the method's own). Any other frame in between, a
+frame on another channel, a body over the connection's MAX-MESSAGE-SIZE or
+more body than the header declared is an unexpected frame
+(%UNEXPECTED-FRAME: the connection is dropped). The body is kept as it
+arrives, not allocated from the declared size. → (values properties
+body-octets)."
   (multiple-value-bind (frame method) (%next-frame conn)
     (when (or method (/= (amqp-frame-type frame) +amqp-frame-header+))
       (%unexpected-frame conn "expected a content header frame"))
+    (when (and channel (/= (amqp-frame-channel frame) channel))
+      (%unexpected-frame conn (format nil "a content header on channel ~D, expected ~D"
+                                      (amqp-frame-channel frame) channel)))
     (let* ((header (decode-content-header frame))
+           (channel (amqp-frame-channel frame))
            (size (getf header :body-size))
-           (body (make-array size :element-type '(unsigned-byte 8)))
+           (limit (amqp-connection-max-message-size conn))
+           (parts '())
            (filled 0))
+      (when (> size limit)
+        (%unexpected-frame conn (format nil "a content body of ~D octets is over max-message-size ~D"
+                                        size limit)))
       (loop while (< filled size)
             do (multiple-value-bind (part method) (%next-frame conn)
                  (when (or method (/= (amqp-frame-type part) +amqp-frame-body+))
                    (%unexpected-frame conn "expected a content body frame"))
+                 (unless (= (amqp-frame-channel part) channel)
+                   (%unexpected-frame conn (format nil "a content body frame on channel ~D, expected ~D"
+                                                   (amqp-frame-channel part) channel)))
                  (let ((payload (amqp-frame-payload part)))
-                   (replace body payload :start1 filled)
+                   (when (> (+ filled (length payload)) size)
+                     (%unexpected-frame conn (format nil "content body frames carry more than the ~D octets declared"
+                                                     size)))
+                   (push payload parts)
                    (incf filled (length payload)))))
-      (values (getf header :properties) body))))
+      (values (getf header :properties)
+              (let ((body (make-array size :element-type '(unsigned-byte 8)))
+                    (at 0))
+                (dolist (payload (nreverse parts) body)
+                  (replace body payload :start1 at)
+                  (incf at (length payload))))))))
 
 (defclass amqp-delivery (mq-protocol:mq-message)
   ((consumer-tag :initarg :consumer-tag :initform nil
@@ -604,7 +628,11 @@ Any other frame in between is an unexpected frame (%UNEXPECTED-FRAME).
             :documentation "The channel it was delivered on: its tag is that channel's.")
    (settled :initarg :settled :initform nil :accessor %delivery-settled
             :documentation "NIL while the broker waits for its ack; :ACK or :NACK
-once sent, :NO-ACK for a no-ack consumer's delivery."))
+once sent, :NO-ACK for a no-ack consumer's delivery.")
+   (properties :initarg :properties :initform nil :reader amqp-delivery-properties
+               :documentation "The content header's basic properties as received, a plist
+(:content-type :delivery-mode :reply-to :expiration :message-id :timestamp
+...); :headers and :correlation-id are also the message's headers and key."))
   (:documentation "A message the broker delivered: an MQ-MESSAGE that also
 knows its consumer, so POLL-MESSAGES hands it out for its own queue only,
 and its connection and channel, so ACK / NACK send its tag only where it is
@@ -644,6 +672,7 @@ is unsettled."
                    :key (getf properties :correlation-id)
                    :payload body
                    :headers (getf properties :headers)
+                   :properties properties
                    :delivery-tag tag
                    :redelivered-p (getf args :redelivered)
                    :exchange (getf args :exchange)
@@ -668,7 +697,7 @@ of reading the wrong reply."
         (write-amqp-method conn :connection-close :channel 0
                            :reply-code 505 :reply-text "UNEXPECTED_FRAME"
                            :class-id 0 :method-id 0)
-      ((or stream-error usocket:socket-error cl+ssl::cl+ssl-error mq-protocol:mq-error) () nil)))
+      ((or stream-error usocket:socket-error cl-stack-ssl:cl+ssl-error mq-protocol:mq-error) () nil)))
   (%drop-socket conn)
   (error 'amqp-frame-error :message text))
 
@@ -678,12 +707,12 @@ Basic.Deliver is kept with its content for POLL-MESSAGES, a Basic.Return
 (an unroutable mandatory publish) is read and skipped. → T if it was one."
   (case (amqp-method-name method)
     (:basic-deliver
-     (multiple-value-bind (properties body) (%read-content conn)
+     (multiple-value-bind (properties body) (%read-content conn (amqp-frame-channel frame))
        (%enqueue-delivery conn (%delivery-message conn (amqp-frame-channel frame)
                                                   method properties body)))
      t)
     (:basic-return
-     (%read-content conn)
+     (%read-content conn (amqp-frame-channel frame))
      t)))
 
 (defun %await (conn replies)
@@ -857,6 +886,12 @@ backtrace then show the function, not the password."
           (amqp-connection-frame-max conn)
           (%negotiate frame-max (or (getf args :frame-max) 0))
           (amqp-connection-heartbeat conn) negotiated-heartbeat)
+    (let ((negotiated (amqp-connection-frame-max conn)))
+      ;; AMQP 0-9-1 4.2.3: frame-max is at least 4096 (frame-min-size).
+      (when (and (plusp negotiated) (< negotiated 4096))
+        (error 'amqp-transport-error
+               :message (format nil "~A: frame-max ~D is under the AMQP 0-9-1 minimum of 4096"
+                                (%endpoint conn) negotiated))))
     (write-amqp-method conn :connection-tune-ok
                        :channel 0
                        :channel-max (amqp-connection-channel-max conn)
@@ -956,7 +991,8 @@ print the URL with the password masked (amqp://user:***@host)."
                              &key url host port user password vhost tls
                                (tls-verify :required) heartbeat (frame-max 131072)
                                (channel-max 0) (channel 1) (locale "en_US")
-                               client-properties (connect-timeout 10) blocked-connection-timeout)
+                               client-properties (connect-timeout 10) blocked-connection-timeout
+                               (max-message-size (* 16 1024 1024)))
   "Connect to a broker and run the handshake. → an AMQP-CONNECTION that owns
 its socket, with CHANNEL open.
 HOST (\"127.0.0.1\"; an IPv6 address with or without brackets), PORT (5672,
@@ -968,6 +1004,9 @@ TCP connect, and then the TLS and AMQP handshakes together; it is not a
 read timeout afterwards (heartbeats are, see %WAIT-FOR-FRAME).
 BLOCKED-CONNECTION-TIMEOUT (seconds, NIL: none) bounds how long a publish
 waits for the broker to lift a Connection.Blocked (AMQP-BLOCKED-TIMEOUT).
+MAX-MESSAGE-SIZE (octets, 16 MiB) is the largest content body taken from
+the broker: a larger one is an AMQP-FRAME-ERROR and drops the connection.
+A negotiated FRAME-MAX under 4096 fails the handshake.
 The socket is an IO-SOCKET:DEADLINE-STREAM (non-blocking, on every OS):
 CONNECT-TIMEOUT is its idle read and write window during the handshake,
 two heartbeat intervals after it (none with :heartbeat 0). TLS runs cl+ssl
@@ -1015,7 +1054,8 @@ both MQ-CONNECTION-ERRORs."
                       (setf conn (make-instance 'amqp-connection
                                                 :stream stream :socket socket
                                                 :host host :port port :channel channel
-                                                :blocked-timeout blocked-connection-timeout))
+                                                :blocked-timeout blocked-connection-timeout
+                                                :max-message-size max-message-size))
                       ;; A malformed frame before the handshake is done means the
                       ;; peer is no AMQP 0-9-1 broker (a TLS port spoken to in
                       ;; plain, an HTTP port): a connection error, as a refused
@@ -1087,7 +1127,7 @@ open."
                 (setf clean (or (null (%connection-socket connection))
                                 (%wait-for-close-ok connection))))
             ((or mq-protocol:mq-error stream-error usocket:socket-error
-                 cl+ssl::cl+ssl-error)
+                 cl-stack-ssl:cl+ssl-error)
                 () nil)))
         (%drop-socket connection :abort (not clean)))
       t)))

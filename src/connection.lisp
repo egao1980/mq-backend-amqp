@@ -125,16 +125,25 @@ yet (it signals broker notifications first): not handed out either.")
    (notifications :initform '() :accessor %pending-notifications
                   :documentation "Broker notifications to signal, oldest first, as
 (condition-type . initargs): see %SIGNAL-NOTIFICATIONS.")
-   (lock :initform (bt2:make-recursive-lock :name "amqp-connection") :reader %connection-lock))
+   (lock :initform (bt2:make-recursive-lock :name "amqp-connection") :reader %connection-lock)
+   (max-message-size :initarg :max-message-size :initform (* 16 1024 1024)
+                     :accessor amqp-connection-max-message-size
+                     :documentation "The largest content body (octets) the client takes from the
+broker: a content header that declares more is an AMQP-FRAME-ERROR and the
+connection is dropped, before anything is allocated. 16 MiB, RabbitMQ's own
+default max_message_size."))
   (:documentation
    "AMQP 0-9-1 connection over a bidirectional octet STREAM (or OCTET-PIPE).
 OPEN-AMQP-CONNECTION makes one that owns its socket, after the handshake."))
 
-(defun make-amqp-connection (&key stream (channel 1) (frame-max 131072))
+(defun make-amqp-connection (&key stream (channel 1) (frame-max 131072)
+                               (max-message-size (* 16 1024 1024)))
+  (check-type max-message-size (integer 0))
   (make-instance 'amqp-connection
                  :stream stream
                  :channel channel
-                 :frame-max frame-max))
+                 :frame-max frame-max
+                 :max-message-size max-message-size))
 
 (defmethod initialize-instance :after ((conn amqp-connection) &key)
   (setf (gethash (amqp-connection-channel conn) (%channels conn))
