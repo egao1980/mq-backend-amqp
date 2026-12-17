@@ -1,5 +1,5 @@
 (defsystem "mq-backend-amqp"
-  :version "0.6.0"
+  :version "0.7.0"
   :description "Pure CL AMQP 0-9-1 backend for mq-protocol: framing, handshake (SASL PLAIN), heartbeats, Basic.Get, push delivery to subscribe handlers, TLS through cl-stack-ssl (RabbitMQ target)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -9,7 +9,7 @@
   :depends-on ("mq-protocol" (:version "binary-protocol" "0.1.1") "encoding-protocol" "usocket"
                (:version "io-socket" "0.4.0")
                (:version "quri" "0.7.2")
-               "cl-stack-ssl" "bordeaux-threads")
+               (:version "cl-stack-ssl" "3.5.9.19") "bordeaux-threads")
   :serial t
   :pathname "src"
   :components ((:file "package")
@@ -46,7 +46,11 @@
                (:file "release-022-test")
                (:file "leftovers-014-test")
                (:file "dispatch-test")
-               (:file "review-1217-test"))
+               (:file "review-1217-test")
+               (:file "tls-client-test")
+               (:file "hygiene-test")
+               (:module "certs" :components ((:static-file "server.crt") (:static-file "server.key")
+                                             (:static-file "other-host.crt") (:static-file "other-host.key"))))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))

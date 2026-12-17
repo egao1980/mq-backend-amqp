@@ -11,8 +11,9 @@
   (:report (lambda (c s)
              (format s "amqp connection error~@[: ~a~]" (mq-protocol:mq-error-message c))))
   (:documentation "The socket could not be opened or failed: CAUSE is the
-io-socket (IO-TIMEOUT, IO-SOCKET-ERROR), usocket, stream or cl+ssl
-condition."))
+io-socket (IO-TIMEOUT, IO-SOCKET-ERROR), usocket or stream condition, a
+CL-STACK-SSL:TLS-ERROR for a failed TLS handshake, or cl+ssl's condition
+on a TLS read or write."))
 
 (define-condition amqp-blocked-timeout (amqp-transport-error)
   ()
@@ -106,11 +107,13 @@ them too."
 (defmacro %with-transport-errors ((endpoint) &body body)
   "Run BODY; a socket, stream or TLS failure becomes AMQP-TRANSPORT-ERROR."
   `(handler-case (progn ,@body)
-     ;; io-socket's IO-TIMEOUT and IO-SOCKET-ERROR are STREAM-ERRORs. cl+ssl
-     ;; exports no base condition; CL+SSL-ERROR is its root. io-socket's
-     ;; SBCL connect makes its sockets with sb-bsd-sockets, whose own errors
-     ;; can escape it (no address family, a name that does not resolve).
-     ((or usocket:socket-error usocket:ns-error stream-error cl-stack-ssl:cl+ssl-error
+     ;; io-socket's IO-TIMEOUT and IO-SOCKET-ERROR are STREAM-ERRORs.
+     ;; cl-stack-ssl: TLS-ERROR for a failed handshake, cl+ssl's own
+     ;; conditions on reads and writes. io-socket's SBCL connect makes its
+     ;; sockets with sb-bsd-sockets, whose own errors can escape it (no
+     ;; address family, a name that does not resolve).
+     ((or usocket:socket-error usocket:ns-error stream-error
+          cl-stack-ssl:tls-error cl-stack-ssl:cl+ssl-error
           #+sbcl sb-bsd-sockets:socket-error
           #+sbcl sb-bsd-sockets:name-service-error)
          (e)
@@ -989,7 +992,7 @@ print the URL with the password masked (amqp://user:***@host)."
 
 (defun open-amqp-connection (&rest args
                              &key url host port user password vhost tls
-                               (tls-verify :required) heartbeat (frame-max 131072)
+                               (tls-verify :required) tls-ca-file heartbeat (frame-max 131072)
                                (channel-max 0) (channel 1) (locale "en_US")
                                client-properties (connect-timeout 10) blocked-connection-timeout
                                (max-message-size (* 16 1024 1024)))
@@ -998,7 +1001,10 @@ its socket, with CHANNEL open.
 HOST (\"127.0.0.1\"; an IPv6 address with or without brackets), PORT (5672,
 5671 with TLS), USER / PASSWORD (\"guest\"), VHOST (\"/\"), or URL
 amqp://user:pass@host:port/vhost; explicit keywords win over URL parts. TLS
-through cl-stack-ssl with TLS-VERIFY (:required). HEARTBEAT: seconds, NIL
+through CL-STACK-SSL:MAKE-TLS-CLIENT-STREAM: TLS-VERIFY :REQUIRED (default)
+checks the chain and HOST (an IP address: the certificate's IP entries),
+:OPTIONAL, or NIL for no check; TLS-CA-FILE (PEM) trusts only its
+certificates, with the stack's TLS defaults. HEARTBEAT: seconds, NIL
 for the broker's proposal, 0 for none. CONNECT-TIMEOUT (seconds) bounds the
 TCP connect, and then the TLS and AMQP handshakes together; it is not a
 read timeout afterwards (heartbeats are, see %WAIT-FOR-FRAME).
@@ -1009,11 +1015,12 @@ the broker: a larger one is an AMQP-FRAME-ERROR and drops the connection.
 A negotiated FRAME-MAX under 4096 fails the handshake.
 The socket is an IO-SOCKET:DEADLINE-STREAM (non-blocking, on every OS):
 CONNECT-TIMEOUT is its idle read and write window during the handshake,
-two heartbeat intervals after it (none with :heartbeat 0). TLS runs cl+ssl
-over its descriptor (its own usocket stream where io-socket has none).
-Signals AMQP-TRANSPORT-ERROR (refused, timed out, TLS, a peer that does not
-speak AMQP 0-9-1) or AMQP-CONNECTION-CLOSED (bad login 403, vhost 530),
-both MQ-CONNECTION-ERRORs."
+two heartbeat intervals after it (none with :heartbeat 0). TLS runs over
+its descriptor (its own usocket stream where io-socket has none).
+Signals AMQP-TRANSPORT-ERROR (refused, timed out, TLS: CAUSE a
+CL-STACK-SSL:TLS-ERROR, a peer that does not speak AMQP 0-9-1) or
+AMQP-CONNECTION-CLOSED (bad login 403, vhost 530), both
+MQ-CONNECTION-ERRORs."
   (declare (ignore host port user password vhost tls))
   (let ((from-url (and url (parse-amqp-url url))))
     (flet ((opt (key default)
@@ -1044,12 +1051,13 @@ both MQ-CONNECTION-ERRORs."
                   connect-timeout endpoint "no AMQP handshake"
                   (lambda ()
                     (let ((stream (if tls
-                                      (cl+ssl:make-ssl-client-stream
+                                      (cl-stack-ssl:make-tls-client-stream
                                        (or (io-socket:deadline-stream-fd socket)
                                            (usocket:socket-stream
                                             (io-socket:deadline-stream-socket socket)))
                                        :hostname host
-                                       :verify tls-verify)
+                                       :verify tls-verify
+                                       :ca-file tls-ca-file)
                                       socket)))
                       (setf conn (make-instance 'amqp-connection
                                                 :stream stream :socket socket
