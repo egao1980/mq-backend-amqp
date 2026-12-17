@@ -1,5 +1,5 @@
 (defsystem "mq-backend-amqp"
-  :version "0.5.0"
+  :version "0.6.0"
   :description "Pure CL AMQP 0-9-1 backend for mq-protocol: framing, handshake (SASL PLAIN), heartbeats, Basic.Get, push delivery to subscribe handlers, TLS through cl-stack-ssl (RabbitMQ target)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -45,7 +45,8 @@
                (:file "adversarial-r6-test")
                (:file "release-022-test")
                (:file "leftovers-014-test")
-               (:file "dispatch-test"))
+               (:file "dispatch-test")
+               (:file "review-1217-test"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "tests failed for ~A" (component-name c)))))

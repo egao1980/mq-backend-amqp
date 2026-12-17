@@ -121,15 +121,20 @@ the outermost one) is done, with the lock released (%WITH-NOTIFICATIONS)."
            ,@body)))))
 
 (defun %body-frames (conn payload channel)
-  "PAYLOAD split into body frames that fit the negotiated frame-max."
+  "PAYLOAD split into body frames that fit the negotiated frame-max. A
+frame-max that leaves no room for a body octet is an AMQP-FRAME-ERROR."
   (let* ((frame-max (amqp-connection-frame-max conn))
          (chunk (if (plusp frame-max) (- frame-max 8) (max 1 (length payload)))))
-    (if (zerop (length payload))
-        '()
-        (loop for start from 0 below (length payload) by chunk
-              collect (encode-body-frame
-                       (subseq payload start (min (length payload) (+ start chunk)))
-                       :channel channel)))))
+    (cond
+      ((zerop (length payload)) '())
+      ((not (plusp chunk))
+       (error 'amqp-frame-error
+              :message (format nil "frame-max ~D leaves no room for a body frame" frame-max)))
+      (t
+       (loop for start from 0 below (length payload) by chunk
+             collect (encode-body-frame
+                      (subseq payload start (min (length payload) (+ start chunk)))
+                      :channel channel))))))
 
 (defun %wait-while-blocked (conn channel)
   "While the broker holds CONN's publishers (Connection.Blocked) and CONN
@@ -158,14 +163,40 @@ not blocked: nothing. The caller holds the lock."
                            (%readable-within-p conn (min left 1/5)))
                      (%drain-incoming conn channel))))))))
 
-(defmethod mq-protocol:publish ((backend amqp-backend) destination message &key)
+(defun %publish-properties (msg properties persistent)
+  "The content header properties of a publish: PROPERTIES (a plist of basic
+properties, see +CONTENT-PROPERTIES+), :delivery-mode 2 when PERSISTENT,
+then the message's headers and key (as correlation-id), which win. An
+unknown property is an AMQP-FRAME-ERROR."
+  (loop for (name nil) on properties by #'cddr
+        unless (assoc name +content-properties+)
+          do (error 'amqp-frame-error
+                    :message (format nil "unknown content property ~S (one of ~{~S~^ ~})"
+                                     name (mapcar #'first +content-properties+))))
+  (append (and (mq-protocol:mq-message-headers msg)
+               (list :headers (mq-protocol:mq-message-headers msg)))
+          (and (mq-protocol:mq-message-key msg)
+               (list :correlation-id
+                     (princ-to-string (mq-protocol:mq-message-key msg))))
+          (and persistent
+               (not (getf properties :delivery-mode))
+               (list :delivery-mode 2))
+          properties))
+
+(defmethod mq-protocol:publish ((backend amqp-backend) destination message
+                                &key persistent properties)
   "Basic.Publish of MESSAGE (or a payload) to DESTINATION: a queue name on
-the default exchange, or (exchange . routing-key). Every frame is encoded
-before any is written, so a message the encoder refuses (a key over 255
-octets, a header with no field-table type) signals AMQP-FRAME-ERROR with
-nothing sent, as pika does. A write cut short drops the connection: half a
-publish on the wire would make the broker read the next request as its
-content. A broker Close that came in before is signalled first (see
+the default exchange, or (exchange . routing-key). PERSISTENT sets
+delivery-mode 2 (the broker keeps the message on a durable queue across a
+restart); PROPERTIES is a plist of other basic properties (:content-type
+:content-encoding :delivery-mode :priority :reply-to :expiration
+:message-id :timestamp :type :user-id :app-id); the message's headers and
+key (as correlation-id) are sent too. Every frame is encoded before any is
+written, so a message the encoder refuses (a key over 255 octets, a header
+with no field-table type, an unknown property) signals AMQP-FRAME-ERROR
+with nothing sent, as pika does. A write cut short drops the connection:
+half a publish on the wire would make the broker read the next request as
+its content. A broker Close that came in before is signalled first (see
 %WITH-BACKEND-CONNECTION), so a publish to a channel the broker closed
 fails instead of being discarded. → the MQ-MESSAGE."
   (let* ((msg (if (mq-protocol:mq-message-p message)
@@ -185,12 +216,7 @@ fails instead of being discarded. → the MQ-MESSAGE."
                            :class-id 60
                            :body-size (length payload)
                            :channel channel
-                           :properties (append
-                                        (and (mq-protocol:mq-message-headers msg)
-                                             (list :headers (mq-protocol:mq-message-headers msg)))
-                                        (and (mq-protocol:mq-message-key msg)
-                                             (list :correlation-id
-                                                   (princ-to-string (mq-protocol:mq-message-key msg))))))
+                           :properties (%publish-properties msg properties persistent))
                           (%body-frames (%conn backend) payload channel)))))
     (%with-backend-connection (conn backend)
       (%wait-while-blocked conn channel)
@@ -318,7 +344,7 @@ this request's answer."
         (when (eq :basic-get-ok (amqp-method-name reply))
           (multiple-value-bind (properties body)
               (let ((*awaited-channel* channel))
-                (%read-content conn))
+                (%read-content conn channel))
             (%delivery-message conn channel reply properties body :queue queue)))))))
 
 (defun %given-tag (message)

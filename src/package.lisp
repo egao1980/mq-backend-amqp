@@ -114,6 +114,9 @@
            #:reject-delivery
            #:skip-delivery
            #:amqp-handler-warning
-           #:amqp-handler-warning-action))
+           #:amqp-handler-warning-action
+           #:amqp-connection-max-message-size
+           #:amqp-delivery-properties
+           #:*max-table-depth*))
 
 (in-package #:mq-backend-amqp)

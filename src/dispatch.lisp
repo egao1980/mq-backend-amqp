@@ -277,7 +277,9 @@ handler is left. An error ends it, kept in AMQP-BACKEND-DISPATCH-ERROR
       (handler-case
           (loop until (finish-p)
                 do (amqp-process-events backend :timeout *dispatch-slice*))
-        (error (e)
+        (serious-condition (e)
+          ;; Not only ERRORs: a STORAGE-CONDITION (stack or heap) ends the
+          ;; thread too, and is kept like an error.
           (bt2:with-recursive-lock-held ((%connection-lock conn))
             (unless (%stop-requested backend)
               (setf (amqp-backend-dispatch-error backend) e))

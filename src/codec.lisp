@@ -216,10 +216,42 @@ plist / hash table F."
     (push-uint buf 4 (length inner))
     (push-octets buf inner)))
 
-(defun decode-field-value (cur)
+(defparameter *max-table-depth* 32
+  "How deep field tables and arrays may nest in one decoded value. RabbitMQ's
+own tables rarely go past 3; deeper is an AMQP-FRAME-ERROR, before the
+recursion can exhaust the stack.")
+
+(defun %decode-length (cur what)
+  "A table or array's 4-octet length, checked against what the frame still
+holds. → the end position."
+  (let* ((at (cursor-pos cur))
+         (n (read-uint cur 4)))
+    (when (> n (cursor-remaining cur))
+      (error 'amqp-frame-error
+             :offset at
+             :message (format nil "~A of ~D octets runs past the frame at offset ~D"
+                              what n at)))
+    (+ (cursor-pos cur) n)))
+
+(defun %check-end (cur end what)
+  "A value inside a table or array must end where its length said."
+  (unless (= (cursor-pos cur) end)
+    (error 'amqp-frame-error
+           :offset (cursor-pos cur)
+           :message (format nil "a value runs past the end of its ~A (offset ~D, end ~D)"
+                            what (cursor-pos cur) end))))
+
+(defun %check-depth (cur depth)
+  (when (> depth *max-table-depth*)
+    (error 'amqp-frame-error
+           :offset (cursor-pos cur)
+           :message (format nil "field table nested too deep (over ~D)" *max-table-depth*))))
+
+(defun decode-field-value (cur &optional (depth 0))
   "One field-table value: its type octet, then the value (AMQP 0-9-1 with
 RabbitMQ's types: t b B s u I i l L f d D S x T F V A). An unknown type
-octet is an AMQP-FRAME-ERROR at its offset."
+octet is an AMQP-FRAME-ERROR at its offset. DEPTH: how many tables and
+arrays it is in (see DECODE-TABLE)."
   (let* ((at (cursor-pos cur))
          (code (code-char (read-uint cur 1))))
     (case code
@@ -245,14 +277,16 @@ octet is an AMQP-FRAME-ERROR at its offset."
       (#\S (decode-longstr cur))
       (#\x (read-bytes cur (read-uint cur 4)))
       (#\T (read-uint cur 8))
-      (#\F (decode-table cur))
+      (#\F (decode-table cur depth))
       (#\V :void)
       (#\A
-       (let* ((n (read-uint cur 4))
-              (end (+ (cursor-pos cur) n))
-              (out '()))
+       (%check-depth cur (1+ depth))
+       (let ((end (%decode-length cur "field array"))
+             (out '()))
          (loop while (< (cursor-pos cur) end)
-               do (push (decode-field-value cur) out))
+               do (push (decode-field-value cur (1+ depth)) out)
+                  (when (> (cursor-pos cur) end)
+                    (%check-end cur end "field array")))
          (coerce (nreverse out) 'simple-vector)))
       (t
        (error 'amqp-frame-error
@@ -260,14 +294,19 @@ octet is an AMQP-FRAME-ERROR at its offset."
               :message (format nil "unknown field-table value type ~S (octet ~D) at offset ~D"
                                code (char-code code) at))))))
 
-(defun decode-table (cur)
-  (let* ((n (read-uint cur 4))
-         (end (+ (cursor-pos cur) n))
-         (out '()))
+(defun decode-table (cur &optional (depth 0))
+  "A field table at CUR → an alist. DEPTH counts the tables and arrays it is
+in (see *MAX-TABLE-DEPTH*); its length must fit the frame and each value end
+inside it."
+  (%check-depth cur (1+ depth))
+  (let ((end (%decode-length cur "field table"))
+        (out '()))
     (loop while (< (cursor-pos cur) end)
           do (let ((name (decode-shortstr cur))
-                   (value (decode-field-value cur)))
-               (push (cons name value) out)))
+                   (value (decode-field-value cur (1+ depth))))
+               (push (cons name value) out)
+               (when (> (cursor-pos cur) end)
+                 (%check-end cur end "field table"))))
     (nreverse out)))
 
 (defun encode-typed (buf type value)
