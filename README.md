@@ -27,7 +27,8 @@ Pure Common Lisp **AMQP 0-9-1** backend for [`mq-protocol`](https://github.com/e
 | `:user` `:password` | `"guest"` | SASL PLAIN (UTF-8). `:password` may be a function of no arguments that returns it: a backtrace then shows the function, not the password. A password inside a `:url` string is in the caller's own frame, so with SBCL's `--disable-debugger` an unhandled connect error prints it; give the URL without it and the password this way |
 | `:vhost` | `"/"` | |
 | `:url` | | `amqp[s]://user:pass@host:port/vhost` (RabbitMQ URI spec: `%2f` is `/`; no path is `/`). User and password are percent-decoded: write `/ ? # @ %` in them as `%2F %3F %23 %40 %25`; errors mask the password. An IPv6 host goes in brackets and comes out without them, as in pika (`amqp://[::1]:5672/%2F` is host `"::1"`). A `+` stays a `+` (percent-decoding only, as in pika). A `quri:uri` is accepted too. Explicit keywords win |
-| `:tls` `:tls-verify` | `nil` `:required` | cl+ssl client stream with SNI and hostname check |
+| `:tls` `:tls-verify` | `nil` `:required` | `cl-stack-ssl:make-tls-client-stream`: SNI, chain and host name checked (an IP host against the certificate's IP entries); `:optional`; `nil`: no check |
+| `:tls-ca-file` | `nil` | a PEM file whose certificates are the only ones trusted (0.7.0); `nil`: the OS trust store. The stack TLS defaults apply either way |
 | `:heartbeat` | broker's (`nil`) | seconds; `0` turns heartbeats off; otherwise the lower of ours and the broker's |
 | `:frame-max` `:channel-max` | `131072` `0` | negotiated with the broker's Tune; a `frame-max` under 4096 (the AMQP 0-9-1 minimum) fails the handshake with `amqp-transport-error` |
 | `:max-message-size` | 16 MiB | the largest content body taken from the broker: a content header that declares more is an `amqp-frame-error` and the connection is dropped, before anything is allocated (RabbitMQ's own default `max_message_size`). Header and body frames must be on the delivery's channel and add up to the declared size |
@@ -97,7 +98,7 @@ pika: `basic_consume(on_message_callback=…)` + `start_consuming()` / `process_
 
 | situation | condition (all `mq-error`) |
 |---|---|
-| refused / timed out connect, dropped socket, TLS failure | `amqp-transport-error` (`mq-connection-error`), the io-socket (`io-timeout`, `io-socket-error`) / usocket / stream / cl+ssl condition in `cause` |
+| refused / timed out connect, dropped socket, TLS failure | `amqp-transport-error` (`mq-connection-error`), the io-socket (`io-timeout`, `io-socket-error`) / usocket / stream condition in `cause`; for a failed TLS handshake a `cl-stack-ssl:tls-error` (`ssl-verify-error`, `tls-handshake-error`), for a TLS read or write cl+ssl's condition |
 | nothing from the broker for two heartbeat intervals | `amqp-transport-error`; the connection is closed |
 | `ack` / `nack` of a delivery not outstanding on the open channel | `amqp-stale-delivery` with `amqp-stale-delivery-tag` and `-reason`; nothing is sent; restart `continue` |
 | broker `Connection.Close`: bad login (403), unknown vhost (530), forced (320) | `amqp-connection-closed` (`mq-connection-error`) with `amqp-reply-code`, `amqp-reply-text`, `amqp-failing-class-id` / `-method-id` |
@@ -118,7 +119,9 @@ The broker's `Close` is always answered with `Close-Ok` before the condition is 
 docker run -d --name rabbitmq-test -p 127.0.0.1:15673:5672 rabbitmq:3.13.7-alpine
 ```
 
-`live-amqps` also wants `MQ_AMQP_TEST_TLS_PORT` and `MQ_AMQP_TEST_CA` (a RabbitMQ with an SSL listener; see the test file).
+`live-amqps` also wants `MQ_AMQP_TEST_TLS_PORT` and `MQ_AMQP_TEST_CA` (a RabbitMQ with an SSL listener; see the test file). Its certificate must list `127.0.0.1` as an IP entry (subjectAltName), not only in the CN.
+
+Changed in 0.7.0: an IP host is checked against the certificate's IP entries (before, cl+ssl matched it like a DNS name, so an IP only in the CN passed). Such a certificate now fails with `ssl-verify-error`; `:tls-verify nil` connects without the check.
 
 ## License
 
