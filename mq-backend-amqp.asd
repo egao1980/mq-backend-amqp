@@ -1,12 +1,12 @@
 (defsystem "mq-backend-amqp"
-  :version "0.7.0"
+  :version "0.8.0"
   :description "Pure CL AMQP 0-9-1 backend for mq-protocol: framing, handshake (SASL PLAIN), heartbeats, Basic.Get, push delivery to subscribe handlers, TLS through cl-stack-ssl (RabbitMQ target)"
   :author "Nikolai Matiushev"
   :license "MIT"
   ;; binary-protocol 0.1.1 unpacks IEEE infinity / NaN (binary-protocol#5);
   ;; quri 0.7.2 parses userinfo before an IPv6 literal (cl-stack-systems#85);
   ;; io-socket 0.4.0 counts buffered + kernel input (io-protocol#9).
-  :depends-on ("mq-protocol" (:version "binary-protocol" "0.1.1") "encoding-protocol" "usocket"
+  :depends-on ((:version "mq-protocol" "0.3.0") (:version "binary-protocol" "0.1.1") "encoding-protocol" "usocket"
                (:version "io-socket" "0.4.0")
                (:version "quri" "0.7.2")
                (:version "cl-stack-ssl" "3.5.9.19") "bordeaux-threads")
