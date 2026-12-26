@@ -87,11 +87,11 @@ pika: `basic_consume(on_message_callback=…)` + `start_consuming()` / `process_
   (sleep 10))  ; CLOSE stops the thread and joins it
 ```
 
-- `:dispatch :thread` (default): one dispatch thread per backend, started by the first `subscribe` with a handler. It ends on `amqp-stop-consuming`, `amqp-unsubscribe` of the last handler, `close`, or when the broker cancels the last consumer. Plain TCP waits on the socket without the connection lock, so other threads publish meanwhile.
+- `:dispatch :thread` (default): one dispatch thread per backend, started by the first `subscribe` with a handler. It ends on `amqp-stop-consuming`, `unsubscribe` of the last handler, `close`, or when the broker cancels the last consumer. Plain TCP waits on the socket without the connection lock, so other threads publish meanwhile.
 - `:dispatch :manual`: drive it yourself. `amqp-process-events backend &key timeout` dispatches what arrived (waiting up to `timeout` s) → count. `amqp-start-consuming backend` loops until `amqp-stop-consuming` or no handler is left.
 - Handlers run with no lock held: they may publish, ack, nack. After a handler returns the delivery is acked (`:auto-ack t`), unless it settled the delivery itself. `:no-ack` consumers settle nothing.
 - Handler errors: `:on-error :requeue` (default) or `:reject` warns `amqp-handler-warning`, then nacks with or without requeue. `:on-error :signal` signals `amqp-handler-error` (an `mq-error`, `cause` / `delivery` / `subscription`) from inside the handler's extent. Both offer restarts `requeue-delivery`, `reject-delivery`, `skip-delivery` (functions of the same names invoke them). An unhandled error stops a dispatch thread; it is kept in `amqp-backend-dispatch-error`.
-- `amqp-unsubscribe backend subscription` → `Basic.Cancel` / `Cancel-Ok`. Deliveries read but not dispatched yet are nacked with requeue; a no-ack consumer's are returned (as pika's `basic_cancel`). mq-protocol has no `unsubscribe` yet.
+- `(stack-mq:unsubscribe backend subscription)` (0.8.0, mq-protocol 0.3.0) → `Basic.Cancel` / `Cancel-Ok`; true, or `NIL` when the consumer was not active. Deliveries read but not dispatched yet are nacked with requeue; a no-ack consumer's are the second value (as pika's `basic_cancel`). `amqp-unsubscribe` is the same with the two values swapped. Both take a consumer tag too.
 - A `nil` handler keeps the old pull behaviour; `poll-messages` never hands out a delivery of a consumer with a handler.
 
 ## Errors

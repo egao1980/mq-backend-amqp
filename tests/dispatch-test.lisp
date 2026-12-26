@@ -153,9 +153,9 @@
       (ok (bt2:threadp thread) "SUBSCRIBE started a dispatch thread")
       (loop repeat 100 until (= 2 (length got)) do (sleep 0.02))
       (ok (equal '("m1" "m2") (reverse got)) (format nil "delivered without a poll (got ~S)" (reverse got)))
-      (mq-backend-amqp:amqp-unsubscribe b sub)
+      (ok (eq t (mq-protocol:unsubscribe b sub)))
       (ok (and (bt2:threadp thread) (not (bt2:thread-alive-p thread)))
-          "AMQP-UNSUBSCRIBE of the last handler joins the thread")
+          "UNSUBSCRIBE of the last handler joins the thread")
       (ok (null (mq-backend-amqp::%dispatcher b))))))
 
 (deftest close-joins-the-dispatch-thread
@@ -190,7 +190,7 @@
       ;; m1 is read (by some other operation) but not dispatched yet.
       (mq-backend-amqp::%drain-incoming conn 1)
       (%written out)
-      (mq-backend-amqp:amqp-unsubscribe b sub)
+      (ok (eq t (mq-protocol:unsubscribe b sub)))
       (let ((written (%written out)))
         (ok (equal "ctag" (getf (%args written :basic-cancel) :consumer-tag)) "Basic.Cancel ctag")
         (ok (equal '((:basic-nack 1 t))
@@ -199,7 +199,20 @@
                            collect (let ((a (mq-backend-amqp:amqp-method-arguments m)))
                                      (list :basic-nack (getf a :delivery-tag) (getf a :requeue)))))
             "m1 goes back to the queue"))
-      (ok (eql 0 (mq-backend-amqp:amqp-process-events b :timeout 0)) "nothing to dispatch after"))))
+      (ok (eql 0 (mq-backend-amqp:amqp-process-events b :timeout 0)) "nothing to dispatch after")
+      (ok (null (mq-protocol:unsubscribe b sub)) "a second UNSUBSCRIBE is NIL")
+      (ok (null (%written out)) "and sends nothing"))))
+
+(deftest unsubscribe-returns-the-no-ack-deliveries-not-dispatched
+  (multiple-value-bind (conn out) (%scripted (%dispatch-script "m1"))
+    (declare (ignore out))
+    (let* ((b (mq-backend-amqp:make-amqp-backend :connection conn))
+           (sub (mq-protocol:subscribe b "q" (lambda (m) (declare (ignore m)))
+                                       :consumer-tag "ctag" :dispatch :manual :no-ack t)))
+      (mq-backend-amqp::%drain-incoming conn 1)
+      (multiple-value-bind (active undispatched) (mq-protocol:unsubscribe b sub)
+        (ok (eq t active))
+        (ok (equal '("m1") (mapcar #'%text undispatched)))))))
 
 (deftest a-dispatch-thread-on-a-socket-delivers-while-others-publish
   ;; A fake broker on 127.0.0.1 (heartbeat-test.lisp): the dispatch thread
@@ -293,7 +306,7 @@
         (unwind-protect
              (let ((sub (progn (mq-backend-amqp:amqp-declare-queue b q)
                                (mq-protocol:subscribe b q (lambda (m) (declare (ignore m)) (incf got))))))
-               (mq-backend-amqp:amqp-unsubscribe b sub)
+               (ok (eq t (mq-protocol:unsubscribe b sub)))
                (ok (null (mq-backend-amqp::%dispatcher b)) "no dispatch thread")
                (mq-protocol:publish b q (mq-protocol:make-mq-message :payload "later"))
                (let ((polled (mq-protocol:poll-messages b q :timeout 2)))

@@ -325,18 +325,23 @@ connection. Its handler is no longer called. Deliveries the client read
 for it but did not dispatch are nacked with requeue, those of a no-ack
 consumer returned (pika's basic_cancel does both); a pull consumer's stay
 for POLL-MESSAGES. When no handler is left on the channel the dispatch
-thread ends and is joined. → the no-ack deliveries not dispatched."
+thread ends and is joined. → the no-ack deliveries not dispatched, and
+whether the consumer was active. MQ-PROTOCOL:UNSUBSCRIBE is the portable
+call."
   (let ((tag (if (stringp subscription)
                  subscription
                  (mq-protocol:mq-subscription-tag subscription)))
         (channel (amqp-backend-channel backend))
+        (active nil)
         (undispatched '()))
     (%with-backend-connection (conn backend)
-      (let ((handled (assoc tag (%cs-handlers (%channel-state conn channel)) :test #'equal)))
-        (when (assoc tag (%consumer-queues conn channel) :test #'equal)
+      (let ((handled (assoc tag (%cs-handlers (%channel-state conn channel)) :test #'equal))
+            (consuming (assoc tag (%consumer-queues conn channel) :test #'equal)))
+        (setf active (and (or handled consuming) t))
+        (when consuming
           (if (%live-p conn)
               (amqp-rpc conn :basic-cancel '(:basic-cancel-ok)
-                        :channel channel :consumer-tag tag :no-wait nil)
+                             :channel channel :consumer-tag tag :no-wait nil)
               (write-amqp-method conn :basic-cancel
                                  :channel channel :consumer-tag tag :no-wait nil)))
         (when handled
@@ -357,4 +362,11 @@ thread ends and is joined. → the no-ack deliveries not dispatched."
             (%settle-quietly backend msg #'mq-protocol:nack :requeue t)))
       (unless (%has-handlers-p backend)
         (%join-dispatcher (%dispatcher backend)))
-      (nreverse no-ack))))
+      (values (nreverse no-ack) active))))
+
+(defmethod mq-protocol:unsubscribe ((backend amqp-backend) subscription &key)
+  "AMQP-UNSUBSCRIBE of SUBSCRIPTION (an MQ-SUBSCRIPTION or a consumer tag).
+→ T, or NIL when it had no consumer on BACKEND's channel; second value: the
+no-ack deliveries read and not dispatched."
+  (multiple-value-bind (no-ack active) (amqp-unsubscribe backend subscription)
+    (values active no-ack)))
