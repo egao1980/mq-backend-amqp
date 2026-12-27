@@ -11,6 +11,16 @@ jobs:
   test:
     uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
 
+  test-impl:
+    strategy:
+      fail-fast: false
+      matrix:
+        lisp: [ccl-bin, abcl-bin]
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    with:
+      lisp: ${{ matrix.lisp }}
+      system: mq-backend-amqp
+
   # The live tests (tests/connect-test.lisp, session-test.lisp,
   # heartbeat-test.lisp) skip without a broker. This job runs them against
   # a real RabbitMQ, plain AMQP and AMQPS, and fails if any of them skipped.

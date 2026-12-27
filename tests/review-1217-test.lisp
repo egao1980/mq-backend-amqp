@@ -83,14 +83,14 @@
       (ok (mq-backend-amqp:amqp-connection-closed-p conn) "the connection is dropped")))
   (testing ":max-message-size is the connection's limit"
     (let ((conn (mq-backend-amqp:make-amqp-connection
-                 :stream (make-two-way-stream
+                 :stream (%duplex
                           (flexi-streams:make-in-memory-input-stream (%header-frame 1 101))
                           (flexi-streams:make-in-memory-output-stream))
                  :max-message-size 100)))
       (ok (= 100 (mq-backend-amqp:amqp-connection-max-message-size conn)))
       (ok (signals (mq-backend-amqp::%read-content conn) 'mq-backend-amqp::amqp-frame-error)))
     (let ((conn (mq-backend-amqp:make-amqp-connection
-                 :stream (make-two-way-stream
+                 :stream (%duplex
                           (flexi-streams:make-in-memory-input-stream
                            (%scripted-octets (%header-frame 1 100)
                                              (mq-backend-amqp:encode-body-frame

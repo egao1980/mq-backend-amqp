@@ -121,6 +121,10 @@ docker run -d --name rabbitmq-test -p 127.0.0.1:15673:5672 rabbitmq:3.13.7-alpin
 
 `live-amqps` also wants `MQ_AMQP_TEST_TLS_PORT` and `MQ_AMQP_TEST_CA` (a RabbitMQ with an SSL listener; see the test file). Its certificate must list `127.0.0.1` as an IP entry (subjectAltName), not only in the CN.
 
+Runs on SBCL, CCL and ABCL (CI: all three, the live tests on SBCL).
+
+Changed in 0.9.1: TLS works on CCL and ABCL (before, `TYPE-ERROR`), through io-socket's `tls-stream`; a publish to a blocked broker that still sends heartbeats waits there too, plain and over TLS (#30). Needs io-socket 0.18.2.
+
 Changed in 0.7.0: an IP host is checked against the certificate's IP entries (before, cl+ssl matched it like a DNS name, so an IP only in the CN passed). Such a certificate now fails with `ssl-verify-error`; `:tls-verify nil` connects without the check.
 
 ## License
