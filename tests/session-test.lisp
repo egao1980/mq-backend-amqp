@@ -221,9 +221,12 @@ protocol header."
 
 (deftest-parametrize bad-amqp-url-errors-mask-the-password
     ((url shown)
-     ("http://app:s3cret@rabbit.internal/" "http://app:***@rabbit.internal/")
-     ("amqp://app:s3cret@/vh" "amqp://app:***@/vh")
-     ("amqps://:p@s3cret@" "amqps://:***@"))
+     ("http://app:s3cret@rabbit.internal/" "http://[REDACTED]@rabbit.internal/")
+     ("amqp://app:s3cret@/vh" "amqp://[REDACTED]@/vh")
+     ("amqps://:p@s3cret@" "amqps://[REDACTED]@")
+     ("http://s3cret@h/" "http://[REDACTED]@h/")
+     ("http://h/?password=s3cret" "http://h/?password=[REDACTED]")
+     ("amqp:/:s3cret" "amqp:[REDACTED]"))
   ;; #7: AMQP_URL comes from configuration; reports end up in logs.
   (let ((text (handler-case (progn (mq-backend-amqp:parse-amqp-url url) "no error")
                 (mq-protocol:mq-error (e) (princ-to-string e)))))

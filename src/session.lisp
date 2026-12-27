@@ -908,19 +908,6 @@ backtrace then show the function, not the password."
 
 ;;; --- amqp:// URLs ----------------------------------------------------------
 
-(defun %redact-url (url)
-  "URL with any password in its userinfo replaced by ***, for error
-reports: URLs come from configuration and reports end up in logs. The
-userinfo is taken to end at the LAST @, not at the first / ? or #, so a
-password that holds one of those unescaped (base64 passwords hold /) is
-masked too. This can over-mask a malformed URL, never under-mask it."
-  (let* ((start (let ((p (search "://" url))) (if p (+ p 3) 0)))
-         (at (position #\@ url :start start :from-end t))
-         (colon (and at (position #\: url :start start :end at))))
-    (if colon
-        (concatenate 'string (subseq url 0 (1+ colon)) "***" (subseq url at))
-        url)))
-
 (defun parse-amqp-url (url)
   "Parse amqp://[user[:password]@]host[:port][/vhost] (amqps:// for TLS), the
 RabbitMQ URI spec: the vhost is the percent-decoded path after its first
@@ -930,14 +917,15 @@ password are percent-decoded, so / ? # @ and % in them must be escaped; a
 in brackets and returned without them, as pika does (amqp://[::1]:5672/ →
 :host \"::1\"). URL is a string or a QURI:URI.
 → plist :host :port :user :password :vhost :tls. Errors are MQ-ERRORs that
-print the URL with the password masked (amqp://user:***@host)."
+print the URL with user, password and query values masked
+(amqp://[REDACTED]@host, REDACTION-PROTOCOL:REDACT-URL)."
   (let* ((url (cond ((stringp url) url)
                     ((quri:uri-p url) (quri:render-uri url))
                     ;; Not printed: it may hold a password.
                     (t (error 'mq-protocol:mq-error
                               :message (format nil "an AMQP URL is a string or a quri:uri, not a ~(~A~)"
                                                (type-of url))))))
-         (shown (%redact-url url)))
+         (shown (redaction-protocol:redact-url url)))
     (flet ((refuse (what &key (hint (find #\@ url)))
              (error 'mq-protocol:mq-error
                     :message (format nil "~A: ~A~:[~; (escape % / ? # @ in the user or ~
