@@ -306,8 +306,8 @@ inside the read would leave it unread."
 under IO-SOCKET:WITH-IO-DEADLINE. Past that, CONN's socket (if given) is
 dropped and AMQP-TRANSPORT-ERROR signalled: \"ENDPOINT: WHAT within SECONDS
 s\", the IO-TIMEOUT as its cause. Every wait of the connection's
-DEADLINE-STREAM is bounded, on every OS; a TLS stream's waits (cl+ssl over
-the raw descriptor) are bounded on SBCL. ON-TIMEOUT, when given, is called
+DEADLINE-STREAM is bounded, on every OS, and a TLS stream's waits too
+(%CLIENT-TLS-STREAM). ON-TIMEOUT, when given, is called
 with the IO-TIMEOUT first and may keep waiting with IO-SOCKET:EXTEND-DEADLINE.
 It is bound outside WITH-IO-DEADLINE so that it also sees the IO-TIMEOUT
 that WITH-IO-DEADLINE makes of SBCL's deadline in a TLS wait (a handler
@@ -410,18 +410,17 @@ is taken to be gone: two heartbeat intervals, and no later than
 
 (defun %pending-input (conn)
   "How many octets the broker sent that CONN's socket holds unread, or NIL
-when unknown: IO-SOCKET:DEADLINE-STREAM-PENDING-INPUT, the octets in the
-DEADLINE-STREAM's own buffer plus those the kernel holds (FIONREAD, SO_NREAD
+when the socket is dead: IO-SOCKET:DEADLINE-STREAM-PENDING-INPUT, the octets in
+the DEADLINE-STREAM's own buffer plus those the kernel holds (FIONREAD, SO_NREAD
 on macOS, ioctlsocket on Windows). It grows while the broker sends, even when
 nothing reads them, however much already waits (a prefetching consumer), and
-a read that moves octets into the buffer does not hide them. NIL outside SBCL,
-where the kernel's count is not known."
+a read that moves octets into the buffer does not hide them. Outside SBCL the
+kernel's count is not known: what is there is read into the buffer and counted,
+so the number stops growing at the buffer's 64 KiB."
   (let ((socket (%connection-socket conn)))
     (and socket
          (handler-case
-             (multiple-value-bind (total kernel)
-                 (io-socket:deadline-stream-pending-input socket)
-               (and kernel total))
+             (values (io-socket:deadline-stream-pending-input socket))
            (io-socket:io-socket-error () nil)))))
 
 (defun %write-octets-within (conn octets)
@@ -978,6 +977,19 @@ print the URL with user, password and query values masked
 
 ;;; --- open / close ----------------------------------------------------------
 
+(defun %client-tls-stream (socket host verify ca-file)
+  "TLS to HOST over SOCKET, a DEADLINE-STREAM: on its descriptor, or where it
+has none (outside SBCL) through IO-SOCKET:WRAP-TLS, whose waits are the
+DEADLINE-STREAM's own, so that a write past its time can go on."
+  (flet ((handshake (transport)
+           (cl-stack-ssl:make-tls-client-stream transport :hostname host
+                                                          :verify verify
+                                                          :ca-file ca-file)))
+    (let ((fd (io-socket:deadline-stream-fd socket)))
+      (if fd
+          (handshake fd)
+          (io-socket:wrap-tls (io-socket:with-tls-io (handshake socket)) socket)))))
+
 (defun open-amqp-connection (&rest args
                              &key url host port user password vhost tls
                                (tls-verify :required) tls-ca-file heartbeat (frame-max 131072)
@@ -1039,13 +1051,7 @@ MQ-CONNECTION-ERRORs."
                   connect-timeout endpoint "no AMQP handshake"
                   (lambda ()
                     (let ((stream (if tls
-                                      (cl-stack-ssl:make-tls-client-stream
-                                       (or (io-socket:deadline-stream-fd socket)
-                                           (usocket:socket-stream
-                                            (io-socket:deadline-stream-socket socket)))
-                                       :hostname host
-                                       :verify tls-verify
-                                       :ca-file tls-ca-file)
+                                      (%client-tls-stream socket host tls-verify tls-ca-file)
                                       socket)))
                       (setf conn (make-instance 'amqp-connection
                                                 :stream stream :socket socket

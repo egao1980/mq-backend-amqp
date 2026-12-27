@@ -25,7 +25,7 @@
   "A connection reading INPUT octets. → (values connection output-stream)."
   (let* ((in (flexi-streams:make-in-memory-input-stream input))
          (out (flexi-streams:make-in-memory-output-stream))
-         (conn (mq-backend-amqp:make-amqp-connection :stream (make-two-way-stream in out)
+         (conn (mq-backend-amqp:make-amqp-connection :stream (%duplex in out)
                                                      :channel 1 :frame-max frame-max)))
     (values conn out)))
 

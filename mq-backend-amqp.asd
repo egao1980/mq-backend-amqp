@@ -1,5 +1,5 @@
 (defsystem "mq-backend-amqp"
-  :version "0.9.0"
+  :version "0.9.1"
   :description "Pure CL AMQP 0-9-1 backend for mq-protocol: framing, handshake (SASL PLAIN), heartbeats, Basic.Get, push delivery to subscribe handlers, TLS through cl-stack-ssl (RabbitMQ target)"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -7,7 +7,8 @@
   ;; quri 0.7.2 parses userinfo before an IPv6 literal (cl-stack-systems#85);
   ;; io-socket 0.4.0 counts buffered + kernel input (io-protocol#9).
   :depends-on ((:version "mq-protocol" "0.3.0") (:version "binary-protocol" "0.1.1") (:version "redaction-protocol" "0.1.0") "encoding-protocol" "usocket"
-               (:version "io-socket" "0.4.0")
+               (:version "io-socket" "0.18.2")
+               "io-socket/tls"
                (:version "quri" "0.7.2")
                (:version "cl-stack-ssl" "3.5.9.19") "bordeaux-threads")
   :serial t
@@ -28,6 +29,7 @@
   :pathname "tests"
   :serial t
   :components ((:file "package")
+               (:file "duplex")
                (:file "frame-test")
                (:file "connection-test")
                (:file "connect-test")

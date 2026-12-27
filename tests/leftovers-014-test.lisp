@@ -69,7 +69,7 @@
 (deftest a-broken-pipe-answering-a-broker-close-is-a-transport-error
   (let* ((in (flexi-streams:make-in-memory-input-stream (%frames (%close-406))))
          (conn (mq-backend-amqp:make-amqp-connection
-                :stream (make-two-way-stream in (make-instance '%broken-pipe)))))
+                :stream (%duplex in (make-instance '%broken-pipe)))))
     (let ((e (handler-case (progn (mq-backend-amqp::%drain-incoming conn 1) nil)
                (error (e) e))))
       (ok (typep e 'mq-backend-amqp:amqp-transport-error)
@@ -232,9 +232,6 @@ thread methods), METHODS a cons whose car lists the methods it got."
                                  (> (get-internal-real-time) end))
                        do (sleep 0.01)
                        finally (return n))))
-          #+sbcl
-          (ok (eql n 20000) (format nil "~S unread octets counted (sent 20000)" n))
-          #-sbcl
-          (ok (null n) (format nil "~S (unknown outside SBCL)" n)))
+          (ok (eql n 20000) (format nil "~S unread octets counted (sent 20000)" n)))
         (close conn :abort t)
         (bt2:join-thread thread)))))
